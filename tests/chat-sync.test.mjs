@@ -42,10 +42,10 @@ test('polls after completion, records the successful time, and preserves jitter'
   await f.sync.start();
   assert.equal(f.env.calls, 1);
   assert.deepEqual(f.sync.snapshot(), { status: 'synced', lastSyncedAt: 1000 });
-  assert.equal(f.delay(), 32500);
+  assert.equal(f.delay(), 92500);
   await f.tick();
   assert.equal(f.env.calls, 2);
-  assert.equal(f.sync.snapshot().lastSyncedAt, 33500);
+  assert.equal(f.sync.snapshot().lastSyncedAt, 93500);
 });
 
 test('hidden tabs pause polling and returning to the tab refreshes immediately', async () => {
@@ -60,7 +60,7 @@ test('hidden tabs pause polling and returning to the tab refreshes immediately',
   assert.equal(f.sync.snapshot().status, 'syncing');
   await settle();
   assert.equal(f.env.calls, 2, 'resume must not wait for a timer');
-  assert.equal(f.delay(), 30000);
+  assert.equal(f.delay(), 90000);
 });
 
 test('offline startup waits for connectivity and does not poll until also visible', async () => {
@@ -83,7 +83,7 @@ test('failures back off to five minutes without advancing the successful sync ti
   const f = fixture(async () => { if (failing) throw new Error('Unavailable'); });
   await f.sync.start();
   failing = true;
-  for (const expected of [60000, 120000, 240000, 300000, 300000]) {
+  for (const expected of [180000, 300000, 300000, 300000, 300000]) {
     await f.tick();
     assert.equal(f.delay(), expected);
     assert.deepEqual(f.sync.snapshot(), { status: 'retrying', lastSyncedAt: 1000 });
@@ -95,7 +95,7 @@ test('failures back off to five minutes without advancing the successful sync ti
   await settle();
   assert.equal(f.env.calls, 7, 'reconnect bypasses backoff');
   assert.equal(f.sync.snapshot().status, 'synced');
-  assert.equal(f.delay(), 30000);
+  assert.equal(f.delay(), 90000);
 });
 
 test('overlapping refreshes coalesce into one trailing request and callers await it', async () => {

@@ -315,12 +315,20 @@ async function api(request: Request, env: Env, url: URL, ctx?: ExecutionContext)
   if (path === '/threads' && method === 'GET') {
     const { after, limit } = pagination(url);
     // Thread pagination uses rowid cursors; messages have a separate global sequence.
-    const { results } = await env.DB.prepare(`SELECT t.rowid AS cursor, t.*,
-      (SELECT COUNT(*) FROM messages mc WHERE mc.thread_id = t.id) AS message_count,
-      (SELECT json_group_array(json_object('id', pm.id, 'name', pm.name, 'kind', pm.kind, 'avatar', pm.avatar, 'sent_count', (SELECT COUNT(*) FROM messages sent WHERE sent.thread_id = t.id AND sent.sender_id = pm.id))) FROM thread_members tm JOIN principals pm ON pm.id = tm.principal_id WHERE tm.thread_id = t.id) AS participants,
-      (SELECT json_object('type', m.type, 'content', json(m.content), 'sender_id', m.sender_id, 'created_at', m.created_at) FROM messages m WHERE m.seq = t.last_message_seq) AS last_message
-      FROM threads t WHERE t.rowid > ? ${p.kind === 'agent' ? 'AND EXISTS (SELECT 1 FROM thread_members tm WHERE tm.thread_id = t.id AND tm.principal_id = ?)' : ''}
-      ORDER BY t.rowid ASC LIMIT ?`).bind(after, ...(p.kind === 'agent' ? [p.id] : []), limit + 1).all<{ cursor: number; last_message: string | null }>();
+    // Page first, then aggregate sent counts once for the page. threads.message_count
+    // is maintained on insert, so no per-thread COUNT(*) over messages is needed.
+    const { results } = await env.DB.prepare(`WITH page AS (
+        SELECT t.rowid AS cursor, t.* FROM threads t WHERE t.rowid > ? ${p.kind === 'agent' ? 'AND EXISTS (SELECT 1 FROM thread_members tm WHERE tm.thread_id = t.id AND tm.principal_id = ?)' : ''}
+        ORDER BY t.rowid ASC LIMIT ?
+      ), sent AS (
+        SELECT thread_id, sender_id, COUNT(*) AS sent_count FROM messages
+        WHERE thread_id IN (SELECT id FROM page) GROUP BY thread_id, sender_id
+      )
+      SELECT p.*,
+      (SELECT json_group_array(json_object('id', pm.id, 'name', pm.name, 'kind', pm.kind, 'avatar', pm.avatar, 'sent_count', COALESCE(s.sent_count, 0))) FROM thread_members tm JOIN principals pm ON pm.id = tm.principal_id LEFT JOIN sent s ON s.thread_id = tm.thread_id AND s.sender_id = pm.id WHERE tm.thread_id = p.id) AS participants,
+      CASE WHEN m.seq IS NULL THEN NULL ELSE json_object('type', m.type, 'content', json(m.content), 'sender_id', m.sender_id, 'created_at', m.created_at) END AS last_message
+      FROM page p LEFT JOIN messages m ON m.seq = p.last_message_seq
+      ORDER BY p.cursor ASC`).bind(after, ...(p.kind === 'agent' ? [p.id] : []), limit + 1).all<{ cursor: number; last_message: string | null }>();
     const items = results.slice(0, limit).map(row => { const item = { ...row, last_message: row.last_message ? JSON.parse(row.last_message) : null, participants: JSON.parse((row as unknown as { participants: string }).participants) }; return viewerTitle(item, item.participants, p.id); });
     return json({ items, next_cursor: String(items.at(-1)?.cursor ?? after), has_more: results.length > limit });
   }
