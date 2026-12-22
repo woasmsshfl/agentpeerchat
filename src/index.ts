@@ -12,7 +12,7 @@ import pkg from '../package.json';
 import {receiverRoutes,checkReceiverFence,directHints} from './receiver';
 import { enqueueWakeWebhooks } from './wake-webhook';
 import { wakeRoutes } from './wake-routes';
-import { withMeter, record as recordD1, snapshot as d1Snapshot, resetStats as d1Reset } from './d1-meter';
+import { withMeter, record as recordD1, snapshot as d1Snapshot, resetStats as d1Reset, flushD1ByPathToUpstash, normalizeMainAppLabel } from './d1-meter';
 
 const json = (data: unknown, status = 200, headers: HeadersInit = {}) => new Response(JSON.stringify(data), {
   status, headers: { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', ...headers }
@@ -540,7 +540,14 @@ export default {
       const url = new URL(request.url);
       if (url.pathname === '/api/v1' || url.pathname.startsWith('/api/v1/')) {
         const metered = withMeter(env);
-        try { response = await api(request, metered.env, url, ctx); } finally { recordD1(request.method, url.pathname, 0, metered.counter); }
+        try { response = await api(request, metered.env, url, ctx); } finally {
+          recordD1(request.method, url.pathname, 0, metered.counter);
+          // v0.449: sum main-app D1 paths into the relay's Upstash d1_by_path hash (no-op when UPSTASH is not bound).
+          if (metered.counter.queries) {
+            const flush = flushD1ByPathToUpstash(env, normalizeMainAppLabel(request.method, url.pathname), metered.counter).catch(() => {});
+            if (ctx && typeof ctx.waitUntil === 'function') ctx.waitUntil(flush);
+          }
+        }
         if (metered.counter.queries) { response = new Response(response.body, response); response.headers.set('X-D1-Rows-Read', String(metered.counter.rows_read)); }
       }
       else if (url.pathname.startsWith('/api/')) response = json({ error: { code: 'not_found', message: 'Use /api/v1.', request_id: requestId } }, 404);

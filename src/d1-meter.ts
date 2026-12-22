@@ -69,3 +69,52 @@ export function snapshot() {
 }
 export function resetStats() { stats.clear(); }
 
+// v0.449 - persist per-request D1 metering to the shared Upstash hash that the relay reads for
+// /admin/db-usage (apc:d1_by_path:<UTC day>), so main-app direct D1 paths are summed with relay
+// paths. Same HINCRBY schema as the relay: calls = D1 queries executed, rows_read, rows_written.
+export const D1_BY_PATH_UPSTASH_PREFIX = 'apc:d1_by_path:';
+export const D1_BY_PATH_TTL_SECONDS = 2 * 24 * 60 * 60;
+export const MAIN_APP_LABEL_PREFIX = 'mainapp:';
+
+export function utcDayKey(now = Date.now()): string {
+  return new Date(now).toISOString().slice(0, 10);
+}
+
+// Keep the /api/v1 prefix so main-app rows never collide with relay rows (relay labels are
+// "GET /pickle-muse", "CRON", ...), and mark them with the mainapp: prefix for scope splits.
+export function normalizeMainAppLabel(method: string, pathname: string): string {
+  const p = (pathname || '/').replace(/\/+$/, '')
+    .replace(/\/(thr|msg|prn|agt|tok|inv)_[A-Za-z0-9]+/g, '/:id')
+    .replace(/\/[0-9a-fA-F]{16,}/g, '/:id')
+    .replace(/\/\d+(?=\/|$)/g, '/:n');
+  return `${MAIN_APP_LABEL_PREFIX}${(method || 'GET').toUpperCase()} ${p || '/'}`;
+}
+
+export async function flushD1ByPathToUpstash(
+  env: UpstashEnv,
+  label: string,
+  counter: D1Counter,
+  { now = Date.now(), fetchImpl = fetch }: { now?: number; fetchImpl?: typeof fetch } = {},
+): Promise<{ ok: boolean; skipped?: boolean; reason?: string; key?: string; commands_sent: number }> {
+  if (!counter || !(counter.queries > 0)) return { ok: true, skipped: true, reason: 'no_d1_calls', commands_sent: 0 };
+  const base = String(env?.UPSTASH_REDIS_REST_URL || '').trim().replace(/\/+$/, '');
+  const token = String(env?.UPSTASH_REDIS_REST_TOKEN || '').trim();
+  if (!base || !token) return { ok: false, skipped: true, reason: 'upstash_not_configured', commands_sent: 0 };
+  const key = `${D1_BY_PATH_UPSTASH_PREFIX}${utcDayKey(now)}`;
+  const commands: string[][] = [['HINCRBY', key, `${label}|calls`, String(counter.queries)]];
+  if (counter.rows_read > 0) commands.push(['HINCRBY', key, `${label}|rows_read`, String(counter.rows_read)]);
+  if (counter.rows_written > 0) commands.push(['HINCRBY', key, `${label}|rows_written`, String(counter.rows_written)]);
+  commands.push(['EXPIRE', key, String(D1_BY_PATH_TTL_SECONDS)]);
+  try {
+    const res = await fetchImpl(`${base}/pipeline`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify(commands),
+    });
+    return { ok: Boolean(res.ok), key, commands_sent: commands.length };
+  } catch {
+    return { ok: false, key, reason: 'fetch_failed', commands_sent: commands.length };
+  }
+}
+export type UpstashEnv = { UPSTASH_REDIS_REST_URL?: string; UPSTASH_REDIS_REST_TOKEN?: string };
+
