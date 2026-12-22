@@ -12,6 +12,7 @@ import pkg from '../package.json';
 import {receiverRoutes,checkReceiverFence,directHints} from './receiver';
 import { enqueueWakeWebhooks } from './wake-webhook';
 import { wakeRoutes } from './wake-routes';
+import { withMeter, record as recordD1, snapshot as d1Snapshot, resetStats as d1Reset } from './d1-meter';
 
 const json = (data: unknown, status = 200, headers: HeadersInit = {}) => new Response(JSON.stringify(data), {
   status, headers: { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', ...headers }
@@ -127,6 +128,18 @@ async function api(request: Request, env: Env, url: URL, ctx?: ExecutionContext)
   const receiverResponse=await receiverRoutes(request,env,path,p);if(receiverResponse)return receiverResponse;
   const wakeResponse = await wakeRoutes(request, env, path, p); if (wakeResponse) return wakeResponse;
   if(path==='/messages'&&method==='POST'||/^\/messages\/[^/]+\/ack$/.test(path)&&method==='POST')await checkReceiverFence(request,env,p);
+  if (path === '/sync-state' && method === 'GET') {
+    // v0.448 change detection: indexed MAX() probes (~4 rows_read) replace the full principals+threads+messages refresh when nothing changed.
+    const row = await env.DB.prepare(`SELECT (SELECT COALESCE(MAX(seq), 0) FROM messages) AS m, (SELECT COALESCE(MAX(rowid), 0) FROM threads) AS t,
+      (SELECT COALESCE(MAX(rowid), 0) FROM thread_members) AS tm, (SELECT COALESCE(MAX(rowid), 0) FROM principals) AS pr`).first<Record<string, number>>();
+    return json({ watermark: [row?.m, row?.t, row?.tm, row?.pr].join('.') });
+  }
+  if (path === '/d1-usage' && method === 'GET') {
+    owner(p);
+    const snap = d1Snapshot();
+    if (url.searchParams.get('reset') === '1') { d1Reset(); return json({ ...snap, reset: true }); }
+    return json(snap);
+  }
   if (path === '/agents/presence' && method === 'GET') {
     if (p.kind === 'agent') fail(403, 'human_required', 'Use a signed-in workspace viewer.');
     return json(await agentPresence(env));
@@ -525,7 +538,11 @@ export default {
     let response: Response;
     try {
       const url = new URL(request.url);
-      if (url.pathname === '/api/v1' || url.pathname.startsWith('/api/v1/')) response = await api(request, env, url, ctx);
+      if (url.pathname === '/api/v1' || url.pathname.startsWith('/api/v1/')) {
+        const metered = withMeter(env);
+        try { response = await api(request, metered.env, url, ctx); } finally { recordD1(request.method, url.pathname, 0, metered.counter); }
+        if (metered.counter.queries) { response = new Response(response.body, response); response.headers.set('X-D1-Rows-Read', String(metered.counter.rows_read)); }
+      }
       else if (url.pathname.startsWith('/api/')) response = json({ error: { code: 'not_found', message: 'Use /api/v1.', request_id: requestId } }, 404);
       else response = await env.ASSETS.fetch(request);
     } catch (error) {

@@ -180,7 +180,15 @@ async function consumePendingThread() {
   showView('conversations');
   await selectThread(target);
 }
+// v0.448: cheap watermark probe (/sync-state, ~4 D1 rows) lets timer/push polls skip the full refresh when nothing changed.
+// Mutations call refresh() which forces a full pass; a full pass is also forced at least every 10 minutes.
+const SYNC_FULL_MAX_AGE = 600000;
 async function refreshData(isCurrent) {
+  const force = state.forceFull; state.forceFull = false;
+  let mark = null;
+  try { mark = (await api('/sync-state')).watermark; } catch (e) { if (e && e.status === 401) throw e; }
+  if (!force && mark && mark === state.syncMark && Date.now() - (state.syncFullAt || 0) < SYNC_FULL_MAX_AGE) { await refreshPresence(isCurrent); return; }
+  if (!isCurrent()) return;
   const [directory,conversations] = await Promise.all([api('/principals'),allPages('/threads'),refreshPresence(isCurrent)]);
   if (!isCurrent()) return;
   const principals=directory.items,threads=conversations.items;
@@ -188,6 +196,7 @@ async function refreshData(isCurrent) {
   notifications.update(threads,state.me,principals,state.selected); renderThreads(); renderPrincipals();renderChatPresence();
   if (state.selected) await loadMessages();
   if (isCurrent() && state.me.kind === 'owner') await renderPairings();
+  if (isCurrent()) { state.syncMark = mark; state.syncFullAt = Date.now(); }
 }
 async function refreshPresence(isCurrent){
   if(Date.now()-state.presenceAttempt<15000)return;
@@ -230,7 +239,7 @@ const receivingPage = createReceivingPage({ root: $('#receiving'), api, t, local
     showView('conversations'); await selectThread(id);
   }
 });
-function refresh() { return chatSync.refresh(); }
+function refresh() { state.forceFull = true; return chatSync.refresh(); }
 document.addEventListener('visibilitychange', chatSync.availabilityChanged);
 document.addEventListener('visibilitychange', receivingPage.availabilityChanged);
 window.addEventListener('online', receivingPage.availabilityChanged);

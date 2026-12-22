@@ -642,3 +642,20 @@ test('hosts without Durable Objects report webhook setup unsupported and never a
     assert.ok(!JSON.stringify(result.data).includes('private-fixture'));
   }
 });
+
+test('v0.448 sync-state watermark changes only on new data; d1-usage is owner-only and metered per path', async () => {
+  const w1 = await call('/sync-state');
+  assert.equal(w1.status, 200); assert.match(w1.data.watermark, /^\d+\.\d+\.\d+\.\d+$/);
+  assert.equal((await call('/sync-state')).data.watermark, w1.data.watermark, 'idle polls must not change the watermark');
+  const threads = (await call('/threads?limit=1')).data.items;
+  assert.ok(threads.length, 'fixture thread exists');
+  const sent = await call('/messages', { method: 'POST', key: ownerKey, idempotency: 'sync-state-1', body: { thread_id: threads[0].id, type: 'text', content: 'watermark probe' } });
+  assert.equal(sent.status, 201);
+  assert.notEqual((await call('/sync-state')).data.watermark, w1.data.watermark, 'a new message must move the watermark');
+  assert.equal((await call('/d1-usage', { key: null })).status, 401);
+  const usage = await call('/d1-usage');
+  assert.equal(usage.status, 200);
+  const row = usage.data.paths.find(p => p.path === 'GET /sync-state');
+  assert.ok(row && row.calls >= 2 && row.queries >= 2, 'sync-state calls are metered per path');
+  assert.ok(usage.data.paths.some(p => p.path === 'GET /threads'), 'path ids are normalized');
+});
