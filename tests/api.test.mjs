@@ -659,3 +659,35 @@ test('v0.448 sync-state watermark changes only on new data; d1-usage is owner-on
   assert.ok(row && row.calls >= 2 && row.queries >= 2, 'sync-state calls are metered per path');
   assert.ok(usage.data.paths.some(p => p.path === 'GET /threads'), 'path ids are normalized');
 });
+
+test('v0.454 thread sender tallies are backfilled, trigger-maintained, and served per page', async () => {
+  // 1. Legacy-populated database: 0019 backfills counts and triggers keep them current.
+  const { DatabaseSync } = await import('node:sqlite');
+  const legacy = new DatabaseSync(':memory:');
+  try {
+    const files = (await readdir('migrations')).filter(f => f.endsWith('.sql')).sort();
+    for (const f of files.filter(f => f < '0019')) legacy.exec(await readFile(`migrations/${f}`, 'utf8'));
+    legacy.exec("INSERT INTO principals(id,name,kind) VALUES ('o','Owner','owner'),('ag','Agent','agent'); INSERT INTO threads(id,title,created_by) VALUES ('t','Legacy','o'); INSERT INTO messages(id,thread_id,sender_id,type,content,idempotency_key,request_hash) VALUES ('m1','t','o','text','\"a\"','k1','h1'),('m2','t','o','text','\"b\"','k2','h2'),('m3','t','ag','text','\"c\"','k3','h3');");
+    legacy.exec(await readFile('migrations/0019_thread_sender_counts.sql', 'utf8'));
+    const backfilled = legacy.prepare('SELECT sender_id, sent_count FROM thread_sender_counts WHERE thread_id = ? ORDER BY sender_id').all('t');
+    assert.deepEqual(backfilled.map(r => [r.sender_id, r.sent_count]), [['ag', 1], ['o', 2]]);
+    legacy.prepare("INSERT INTO messages(id,thread_id,sender_id,type,content,idempotency_key,request_hash) VALUES ('m4','t','ag','text','\"d\"','k4','h4')").run();
+    assert.equal(legacy.prepare("SELECT sent_count FROM thread_sender_counts WHERE thread_id='t' AND sender_id='ag'").get().sent_count, 2);
+    legacy.prepare("DELETE FROM messages WHERE id='m4'").run();
+    assert.equal(legacy.prepare("SELECT sent_count FROM thread_sender_counts WHERE thread_id='t' AND sender_id='ag'").get().sent_count, 1);
+  } finally { legacy.close(); }
+
+  // 2. Live API: GET /threads reports per-sender counts matching posted messages, for owner and member agent.
+  const thread = (await call('/threads', { method: 'POST', body: { title: 'Sender tally fixture', members: [a.id, b.id] } })).data.thread;
+  const aKey = (await call('/tokens', { method: 'POST', body: { principal_id: a.id, label: 'Tally member' } })).data.token.token;
+  const posts = [[ownerKey, 'tally-1', 'one'], [aKey, 'tally-2', 'two'], [aKey, 'tally-3', 'three']];
+  for (const [key, idem, text] of posts) {
+    assert.equal((await call('/messages', { method: 'POST', key, idempotency: idem, body: { thread_id: thread.id, type: 'text', content: text } })).status, 201);
+  }
+  const ownerList = (await call('/threads?limit=100')).data.items.find(t => t.id === thread.id);
+  const tally = Object.fromEntries(ownerList.participants.map(p => [p.id, p.sent_count]));
+  assert.equal(tally[ownerId], 1); assert.equal(tally[a.id], 2); assert.equal(tally[b.id], 0);
+  const agentList = (await call('/threads?limit=100', { key: aKey })).data.items.find(t => t.id === thread.id);
+  assert.deepEqual(agentList.participants.map(p => [p.id, p.sent_count]).sort(), ownerList.participants.map(p => [p.id, p.sent_count]).sort());
+  assert.equal(agentList.message_count, 3);
+});

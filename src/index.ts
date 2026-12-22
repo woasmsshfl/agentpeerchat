@@ -328,17 +328,14 @@ async function api(request: Request, env: Env, url: URL, ctx?: ExecutionContext)
   if (path === '/threads' && method === 'GET') {
     const { after, limit } = pagination(url);
     // Thread pagination uses rowid cursors; messages have a separate global sequence.
-    // Page first, then aggregate sent counts once for the page. threads.message_count
-    // is maintained on insert, so no per-thread COUNT(*) over messages is needed.
+    // threads.message_count and thread_sender_counts (v0.454, maintained by triggers on
+    // messages) keep this page free of any per-thread COUNT(*) over messages.
     const { results } = await env.DB.prepare(`WITH page AS (
         SELECT t.rowid AS cursor, t.* FROM threads t WHERE t.rowid > ? ${p.kind === 'agent' ? 'AND EXISTS (SELECT 1 FROM thread_members tm WHERE tm.thread_id = t.id AND tm.principal_id = ?)' : ''}
         ORDER BY t.rowid ASC LIMIT ?
-      ), sent AS (
-        SELECT thread_id, sender_id, COUNT(*) AS sent_count FROM messages
-        WHERE thread_id IN (SELECT id FROM page) GROUP BY thread_id, sender_id
       )
       SELECT p.*,
-      (SELECT json_group_array(json_object('id', pm.id, 'name', pm.name, 'kind', pm.kind, 'avatar', pm.avatar, 'sent_count', COALESCE(s.sent_count, 0))) FROM thread_members tm JOIN principals pm ON pm.id = tm.principal_id LEFT JOIN sent s ON s.thread_id = tm.thread_id AND s.sender_id = pm.id WHERE tm.thread_id = p.id) AS participants,
+      (SELECT json_group_array(json_object('id', pm.id, 'name', pm.name, 'kind', pm.kind, 'avatar', pm.avatar, 'sent_count', COALESCE(sc.sent_count, 0))) FROM thread_members tm JOIN principals pm ON pm.id = tm.principal_id LEFT JOIN thread_sender_counts sc ON sc.thread_id = tm.thread_id AND sc.sender_id = pm.id WHERE tm.thread_id = p.id) AS participants,
       CASE WHEN m.seq IS NULL THEN NULL ELSE json_object('type', m.type, 'content', json(m.content), 'sender_id', m.sender_id, 'created_at', m.created_at) END AS last_message
       FROM page p LEFT JOIN messages m ON m.seq = p.last_message_seq
       ORDER BY p.cursor ASC`).bind(after, ...(p.kind === 'agent' ? [p.id] : []), limit + 1).all<{ cursor: number; last_message: string | null }>();
