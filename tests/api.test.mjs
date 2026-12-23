@@ -691,3 +691,121 @@ test('v0.454 thread sender tallies are backfilled, trigger-maintained, and serve
   assert.deepEqual(agentList.participants.map(p => [p.id, p.sent_count]).sort(), ownerList.participants.map(p => [p.id, p.sent_count]).sort());
   assert.equal(agentList.message_count, 3);
 });
+test('v0.459 GET /threads/:id serves marker-validated cached members/pages, ETag 304, and invalidates immediately on writes', async () => {
+  // 1. Migration 0020: legacy database gets the counter row and triggers that bump it.
+  const { DatabaseSync } = await import('node:sqlite');
+  const legacy = new DatabaseSync(':memory:');
+  try {
+    const files = (await readdir('migrations')).filter(f => f.endsWith('.sql')).sort();
+    for (const f of files.filter(f => f < '0020')) legacy.exec(await readFile(`migrations/${f}`, 'utf8'));
+    legacy.exec("INSERT INTO principals(id,name,kind) VALUES ('o','Owner','owner'),('ag','Agent','agent'),('ag2','Agent 2','agent'); INSERT INTO threads(id,title,created_by) VALUES ('t','Legacy','o'); INSERT INTO thread_members(thread_id,principal_id) VALUES ('t','o'),('t','ag'); INSERT INTO messages(id,thread_id,sender_id,type,content,idempotency_key,request_hash) VALUES ('m1','t','o','text','\"a\"','k1','h1');");
+    legacy.exec(await readFile('migrations/0020_thread_cache_state.sql', 'utf8'));
+    const state = () => legacy.prepare('SELECT principals_version AS p, members_version AS m, messages_version AS g FROM thread_cache_state WHERE id = 1').get();
+    assert.deepEqual({ ...state() }, { p: 0, m: 0, g: 0 });
+    legacy.prepare("UPDATE principals SET name = 'Renamed' WHERE id = 'ag'").run();
+    legacy.prepare("INSERT INTO thread_members(thread_id,principal_id) VALUES ('t','ag2')").run();
+    legacy.prepare("UPDATE messages SET content = '\"b\"' WHERE id = 'm1'").run();
+    assert.deepEqual({ ...state() }, { p: 1, m: 1, g: 1 });
+    legacy.prepare("DELETE FROM thread_members WHERE thread_id = 't' AND principal_id = 'ag2'").run();
+    legacy.prepare("DELETE FROM messages WHERE id = 'm1'").run();
+    assert.deepEqual({ ...state() }, { p: 1, m: 2, g: 2 });
+  } finally { legacy.close(); }
+
+  // 2. Live API cache behaviour, invalidation and ETag/304.
+  const aKey = (await call('/tokens', { method: 'POST', body: { principal_id: a.id, label: 'v459 a' } })).data.token.token;
+  const bKey = (await call('/tokens', { method: 'POST', body: { principal_id: b.id, label: 'v459 b' } })).data.token.token;
+  const cKey = (await call('/tokens', { method: 'POST', body: { principal_id: c.id, label: 'v459 c' } })).data.token.token;
+  const thread = (await call('/threads', { method: 'POST', key: aKey, body: { title: 'v0.459 cache fixture', members: [b.id] } })).data.thread;
+  const post = (key, idem, content) => call('/messages', { method: 'POST', key, idempotency: idem, body: { thread_id: thread.id, type: 'text', content } });
+  for (let i = 1; i <= 3; i++) assert.equal((await post(aKey, `v459-seed-${i}`, `seed ${i}`)).status, 201);
+  const url = `/threads/${thread.id}?after=0&limit=50`;
+  const first = await call(url, { key: aKey });
+  assert.equal(first.status, 200);
+  assert.equal(first.data.items.length, 3);
+  assert.ok(first.headers.get('etag'), 'ETag header is present');
+  const second = await call(url, { key: aKey });
+  assert.equal(second.status, 200);
+  assert.equal(second.headers.get('x-cache'), 'HIT');
+  assert.equal(second.headers.get('x-thread-cache'), 'm=hit,p=hit');
+  assert.equal(second.headers.get('etag'), first.headers.get('etag'));
+  assert.deepEqual(second.data, first.data, 'cached response is byte-equivalent JSON');
+  const hitRows = Number(second.headers.get('x-d1-rows-read'));
+  const missRows = Number(first.headers.get('x-d1-rows-read'));
+  assert.ok(Number.isFinite(hitRows) && hitRows <= 6, `cache hit stays at auth+probe rows (got ${hitRows})`);
+  assert.ok(missRows > hitRows, `first read (${missRows}) reads more than a cache hit (${hitRows})`);
+  // member/page caches are shared across viewers; agent isolation is still enforced
+  const bView = await call(url, { key: bKey });
+  assert.equal(bView.status, 200);
+  assert.equal(bView.headers.get('x-cache'), 'HIT');
+  assert.equal((await call(url, { key: cKey })).status, 404, 'non-member agent stays isolated');
+  // ETag / If-None-Match → 304 with an empty body
+  const raw = await mf.dispatchFetch(`${origin}/api/v1${url}`, { headers: { Authorization: `Bearer ${aKey}`, 'If-None-Match': first.headers.get('etag') } });
+  assert.equal(raw.status, 304);
+  assert.equal(await raw.text(), '');
+  assert.equal(raw.headers.get('etag'), first.headers.get('etag'));
+  assert.equal(raw.headers.get('x-cache'), 'HIT');
+  const mismatch = await mf.dispatchFetch(`${origin}/api/v1${url}`, { headers: { Authorization: `Bearer ${aKey}`, 'If-None-Match': '"thr-does-not-match"' } });
+  assert.equal(mismatch.status, 200);
+  // a new message invalidates cached pages immediately (thread message counter marker)
+  const added = await post(bKey, 'v459-new-message', 'fresh message');
+  assert.equal(added.status, 201);
+  const afterMsg = await call(url, { key: aKey });
+  assert.equal(afterMsg.status, 200);
+  assert.equal(afterMsg.data.items.length, 4);
+  assert.equal(afterMsg.data.items.at(-1).id, added.data.message.id);
+  assert.notEqual(afterMsg.headers.get('x-cache'), 'HIT');
+  assert.notEqual(afterMsg.headers.get('etag'), first.headers.get('etag'));
+  assert.equal((await call(url, { key: aKey })).headers.get('x-cache'), 'HIT');
+  // ?fresh=1 bypasses cache reads and refreshes the entry
+  const fresh = await call(`${url}&fresh=1`, { key: aKey });
+  assert.equal(fresh.status, 200);
+  assert.equal(fresh.headers.get('x-cache'), 'BYPASS');
+  assert.equal((await call(url, { key: aKey })).headers.get('x-cache'), 'HIT');
+  // member add invalidates the members cache immediately
+  const addedMember = await call(`/threads/${thread.id}/members`, { method: 'POST', key: aKey, body: { members: [c.id] } });
+  assert.equal(addedMember.status, 200);
+  const afterMember = await call(url, { key: aKey });
+  assert.equal(afterMember.status, 200);
+  assert.equal(afterMember.data.thread.members.length, 3);
+  assert.ok(afterMember.data.thread.members.some(m => m.id === c.id));
+  assert.notEqual(afterMember.headers.get('x-cache'), 'HIT');
+  assert.equal((await call(url, { key: cKey })).status, 200, 'new member can read immediately');
+  assert.equal((await call(url, { key: aKey })).headers.get('x-cache'), 'HIT');
+  // principal profile edit invalidates the members cache immediately
+  const renamed = await call(`/principals/${b.id}`, { method: 'PATCH', body: { name: 'Builder v459' } });
+  assert.equal(renamed.status, 200);
+  const afterRename = await call(url, { key: aKey });
+  assert.equal(afterRename.status, 200);
+  assert.ok(afterRename.data.thread.members.some(m => m.id === b.id && m.name === 'Builder v459'));
+  assert.notEqual(afterRename.headers.get('x-cache'), 'HIT');
+  // thread title is read fresh from the probe row even when both caches hit
+  const titled = await call(`/threads/${thread.id}`, { method: 'PATCH', key: aKey, body: { title: 'v0.459 renamed' } });
+  assert.equal(titled.status, 200);
+  const afterTitle = await call(url, { key: aKey });
+  assert.equal(afterTitle.data.thread.title, 'v0.459 renamed');
+  assert.equal(afterTitle.headers.get('x-cache'), 'HIT');
+  // cursor pages are cached independently and paginate correctly
+  const page1 = await call(`/threads/${thread.id}?after=0&limit=2`, { key: aKey });
+  const page1b = await call(`/threads/${thread.id}?after=0&limit=2`, { key: aKey });
+  assert.equal(page1.data.items.length, 2);
+  assert.equal(page1.data.has_more, true);
+  assert.equal(page1b.headers.get('x-cache'), 'HIT');
+  assert.deepEqual(page1b.data, page1.data);
+  const page2 = await call(`/threads/${thread.id}?after=${page1.data.next_cursor}&limit=2`, { key: aKey });
+  assert.equal(page2.data.items.length, 2);
+  assert.ok(page2.data.items[0].seq > page1.data.items.at(-1).seq);
+  assert.ok(!page1.data.items.some(m => page2.data.items.some(n => n.id === m.id)));
+  // direct chat titles stay viewer-relative with shared member/page caches
+  const dm = (await call('/messages', { method: 'POST', key: aKey, idempotency: 'v459-dm', body: { to: [c.id], type: 'text', content: 'dm hello' } })).data;
+  const dmA = await call(`/threads/${dm.message.thread_id}?limit=10`, { key: aKey });
+  const dmC = await call(`/threads/${dm.message.thread_id}?limit=10`, { key: cKey });
+  assert.equal(dmA.status, 200);
+  assert.equal(dmC.status, 200);
+  assert.equal(dmA.data.thread.title, (await call('/me', { key: cKey })).data.principal.name);
+  assert.equal(dmC.data.thread.title, (await call('/me', { key: aKey })).data.principal.name);
+  // validation and missing-thread precedence are unchanged
+  assert.equal((await call(`/threads/${thread.id}?after=-1`, { key: aKey })).status, 400);
+  assert.equal((await call(`/threads/${thread.id}?limit=999`, { key: aKey })).status, 400);
+  assert.equal((await call('/threads/thr_missing_v459', { key: aKey })).status, 404);
+  assert.equal((await call(`/threads/${thread.id}?after=-1`, { key: cKey })).status, 400);
+});

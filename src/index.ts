@@ -5,7 +5,8 @@ import { agentMailbox } from './mailbox';
 import { avatarValue } from './avatar';
 import { pairingPublic, pairingOwner } from './pairing';
 import { ownerLoginRedeem, ownerLoginAgent } from './owner-login';
-import type { Env, Message, Principal } from './types';
+import type { Env, Message, Page, Principal } from './types';
+import { ifNoneMatchThreadV0459, isFreshThreadRequest, probeThreadV0459, readThreadMembersCacheV0459, readThreadPageCacheV0459, threadCacheDisabled, threadEtagV0459, writeThreadMembersCacheV0459, writeThreadPageCacheV0459, type ThreadProbe } from './thread-cache';
 import { D1MessageStore, IdempotencyConflict } from './store';
 import { ApiError, authenticate, browserSessionToken, body, checkOrigin, equalsSecret, fail, hash, human, id, ids, mintToken, owner, pagination, secret, sessionCookie, str } from './security';
 import pkg from '../package.json';
@@ -391,10 +392,47 @@ async function api(request: Request, env: Env, url: URL, ctx?: ExecutionContext)
     return json({ thread: { ...thread, title } });
   }
   if (match && method === 'GET') {
-    const thread = await threadAccess(env, match[1], p), { after, limit } = pagination(url);
-    const members = await threadMembers(env, match[1]);
-    const page = await store.listThread(match[1], after, limit);
-    return json({ thread: { ...viewerTitle(thread, members, p.id), members }, ...page });
+    // v0.459 — polling read reduction (seq 1792/1799): one cheap probe query (live thread row
+    // + change marker) validates isolate/edge cached members and message pages. Legacy path
+    // stays available via THREAD_CACHE_V0459=off or before migration 0020 is applied.
+    const threadId = match[1];
+    const legacyThreadGet = async () => {
+      const thread = await threadAccess(env, threadId, p), { after, limit } = pagination(url);
+      const members = await threadMembers(env, threadId);
+      const page = await store.listThread(threadId, after, limit);
+      return json({ thread: { ...viewerTitle(thread, members, p.id), members }, ...page });
+    };
+    if (threadCacheDisabled(env)) return legacyThreadGet();
+    let probe: ThreadProbe | null = null;
+    try { probe = await probeThreadV0459(env, threadId); }
+    catch (error) {
+      if (error instanceof Error && error.message.includes('no such table')) return legacyThreadGet();
+      throw error;
+    }
+    if (!probe) fail(404, 'not_found', 'Thread not found.');
+    const bypass = isFreshThreadRequest(url), nowMs = Date.now();
+    let members: Principal[] | null = null, membersHit = false;
+    if (!bypass) { members = await readThreadMembersCacheV0459(url.origin, threadId, probe.cv, nowMs); if (members) membersHit = true; }
+    if (!members) {
+      members = await threadMembers(env, threadId);
+      await writeThreadMembersCacheV0459(url.origin, threadId, probe.cv, members, nowMs);
+    }
+    const membersList: Principal[] = members;
+    if (p.kind === 'agent' && !membersList.some(member => member.id === p.id)) fail(404, 'not_found', 'Thread not found.');
+    const { after, limit } = pagination(url);
+    let page: Page<Message> | null = null, pageHit = false;
+    if (!bypass) { page = await readThreadPageCacheV0459(url.origin, threadId, after, limit, probe.marker, nowMs); if (page) pageHit = true; }
+    if (!page) {
+      page = await store.listThread(threadId, after, limit);
+      await writeThreadPageCacheV0459(url.origin, threadId, after, limit, probe.marker, page, nowMs);
+    }
+    const pageResult: Page<Message> = page;
+    const body = JSON.stringify({ thread: { ...viewerTitle(probe.row, membersList, p.id), members: membersList }, ...pageResult });
+    const etag = threadEtagV0459(body);
+    const cacheState = bypass ? 'BYPASS' : membersHit && pageHit ? 'HIT' : membersHit || pageHit ? 'PARTIAL' : 'MISS';
+    const headers = { ETag: etag, 'X-Cache': cacheState, 'X-Thread-Cache': `m=${membersHit ? 'hit' : 'miss'},p=${pageHit ? 'hit' : 'miss'}` };
+    if (ifNoneMatchThreadV0459(request, etag)) return new Response(null, { status: 304, headers: { ...headers, 'Cache-Control': 'no-store' } });
+    return new Response(body, { status: 200, headers: { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', ...headers } });
   }
   if (path === '/messages' && method === 'POST') {
     const b = await body(request), key = str(request.headers.get('Idempotency-Key'), 'Idempotency-Key', 128);
