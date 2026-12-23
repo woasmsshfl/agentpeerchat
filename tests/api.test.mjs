@@ -809,3 +809,73 @@ test('v0.459 GET /threads/:id serves marker-validated cached members/pages, ETag
   assert.equal((await call('/threads/thr_missing_v459', { key: aKey })).status, 404);
   assert.equal((await call(`/threads/${thread.id}?after=-1`, { key: cKey })).status, 400);
 });
+
+test('v0.459b tail-window page cache: after-cursor churn after new messages is served from one cached tail with no D1 page read', async () => {
+  const aKey = (await call('/tokens', { method: 'POST', body: { principal_id: a.id, label: 'v459b a' } })).data.token.token;
+  const bKey = (await call('/tokens', { method: 'POST', body: { principal_id: b.id, label: 'v459b b' } })).data.token.token;
+  const thread = (await call('/threads', { method: 'POST', key: aKey, body: { title: 'v0.459b tail fixture', members: [b.id] } })).data.thread;
+  const post = (key, idem, content) => call('/messages', { method: 'POST', key, idempotency: idem, body: { thread_id: thread.id, type: 'text', content } });
+  let lastSeq = 0;
+  for (let i = 1; i <= 5; i++) {
+    const r = await post(i % 2 ? aKey : bKey, `v459b-seed-${i}`, `tail seed ${i}`);
+    assert.equal(r.status, 201);
+    lastSeq = r.data.message.seq;
+  }
+  const tailUrl = (after) => `/threads/${thread.id}?after=${Math.max(0, after)}&limit=50`;
+
+  // 1) First tail cursor after the seed messages: one tail read from D1 (page cache miss), then cached.
+  const first = await call(tailUrl(lastSeq - 40), { key: aKey });
+  assert.equal(first.status, 200);
+  assert.equal(first.headers.get('x-thread-cache-tail'), '1');
+  assert.notEqual(first.headers.get('x-cache'), 'HIT');
+  assert.equal(first.data.items.length, 5);
+  const firstRows = Number(first.headers.get('x-d1-rows-read'));
+
+  // 2) A different tail cursor (same marker) derives from the cached tail with zero D1 page read.
+  const before = await call('/d1-usage', { key: ownerKey });
+  const second = await call(tailUrl(lastSeq - 30), { key: aKey });
+  assert.equal(second.status, 200);
+  assert.equal(second.headers.get('x-cache'), 'HIT');
+  assert.equal(second.headers.get('x-thread-cache'), 'm=hit,p=hit');
+  assert.equal(second.headers.get('x-thread-cache-tail'), '1');
+  const hitRows = Number(second.headers.get('x-d1-rows-read'));
+  assert.ok(hitRows <= 6, `tail-derived hit stays at auth+probe rows (got ${hitRows})`);
+  assert.ok(firstRows > hitRows, `tail fetch (${firstRows}) reads more than a derived hit (${hitRows})`);
+  assert.equal(second.data.items.length, 5);
+  assert.equal(second.data.has_more, false);
+  assert.equal(second.data.next_cursor, String(lastSeq));
+  assert.ok(before.status === 200 || before.status === 403);
+
+  // Derived page is byte-equivalent to a D1 page for the same cursor (?fresh=1 bypasses caches).
+  const fresh = await call(`${tailUrl(lastSeq - 30)}&fresh=1`, { key: aKey });
+  assert.equal(fresh.status, 200);
+  assert.equal(fresh.headers.get('x-cache'), 'BYPASS');
+  assert.deepEqual(second.data, fresh.data, 'tail-derived page equals the D1 page');
+
+  // 3) A new message moves the marker: first request rebuilds the tail once, next cursor derives.
+  const added = await post(aKey, 'v459b-new-message', 'fresh tail message');
+  assert.equal(added.status, 201);
+  const lastSeq2 = added.data.message.seq;
+  const afterMsg = await call(tailUrl(lastSeq2 - 40), { key: aKey });
+  assert.equal(afterMsg.status, 200);
+  assert.equal(afterMsg.headers.get('x-thread-cache-tail'), '1');
+  assert.notEqual(afterMsg.headers.get('x-cache'), 'HIT');
+  assert.equal(afterMsg.data.items.length, 6);
+  assert.equal(afterMsg.data.items.at(-1).id, added.data.message.id);
+  const afterMsg2 = await call(tailUrl(lastSeq2 - 15), { key: aKey });
+  assert.equal(afterMsg2.headers.get('x-cache'), 'HIT');
+  assert.equal(afterMsg2.headers.get('x-thread-cache-tail'), '1');
+  assert.ok(Number(afterMsg2.headers.get('x-d1-rows-read')) <= 6);
+  assert.equal(afterMsg2.data.items.at(-1).id, added.data.message.id);
+  assert.equal(afterMsg2.data.items.length, 6);
+
+  // 4) A cursor older than the tail window falls back to a normal D1 page read and still paginates correctly.
+  const older = await call(`/threads/${thread.id}?after=0&limit=2`, { key: aKey });
+  assert.equal(older.status, 200);
+  assert.equal(older.headers.get('x-thread-cache-tail'), null);
+  assert.equal(older.data.items.length, 2);
+  assert.equal(older.data.has_more, true);
+  const olderNext = await call(`/threads/${thread.id}?after=${older.data.next_cursor}&limit=2`, { key: aKey });
+  assert.equal(olderNext.status, 200);
+  assert.ok(olderNext.data.items[0].seq > older.data.items.at(-1).seq);
+});

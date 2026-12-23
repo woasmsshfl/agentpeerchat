@@ -6,7 +6,7 @@ import { avatarValue } from './avatar';
 import { pairingPublic, pairingOwner } from './pairing';
 import { ownerLoginRedeem, ownerLoginAgent } from './owner-login';
 import type { Env, Message, Page, Principal } from './types';
-import { ifNoneMatchThreadV0459, isFreshThreadRequest, probeThreadV0459, readThreadMembersCacheV0459, readThreadPageCacheV0459, threadCacheDisabled, threadEtagV0459, writeThreadMembersCacheV0459, writeThreadPageCacheV0459, type ThreadProbe } from './thread-cache';
+import { deriveThreadPageFromTailV0460, ifNoneMatchThreadV0459, isFreshThreadRequest, probeThreadV0459, readThreadMembersCacheV0459, readThreadPageCacheV0459, readThreadTailCacheV0460, threadCacheDisabled, threadEtagV0459, writeThreadMembersCacheV0459, writeThreadPageCacheV0459, writeThreadTailCacheV0460, THREAD_TAIL_LIMIT_V0460, THREAD_TAIL_WINDOW_V0460, type ThreadProbe } from './thread-cache';
 import { D1MessageStore, IdempotencyConflict } from './store';
 import { ApiError, authenticate, browserSessionToken, body, checkOrigin, equalsSecret, fail, hash, human, id, ids, mintToken, owner, pagination, secret, sessionCookie, str } from './security';
 import pkg from '../package.json';
@@ -420,8 +420,26 @@ async function api(request: Request, env: Env, url: URL, ctx?: ExecutionContext)
     const membersList: Principal[] = members;
     if (p.kind === 'agent' && !membersList.some(member => member.id === p.id)) fail(404, 'not_found', 'Thread not found.');
     const { after, limit } = pagination(url);
-    let page: Page<Message> | null = null, pageHit = false;
+    let page: Page<Message> | null = null, pageHit = false, pageTail = false;
     if (!bypass) { page = await readThreadPageCacheV0459(url.origin, threadId, after, limit, probe.marker, nowMs); if (page) pageHit = true; }
+    // v0.459b — after-cursor churn: tail cursors (new-message polls change after every message) share one
+    // marker-validated tail window cache, so only the first request after a message reads the tail from D1.
+    const tailAfter = Math.max(0, Number(probe.row.last_message_seq ?? 0) - THREAD_TAIL_WINDOW_V0460);
+    if (!page && !bypass && after >= tailAfter && limit <= THREAD_TAIL_WINDOW_V0460) {
+      let tail = await readThreadTailCacheV0460(url.origin, threadId, probe.marker, nowMs);
+      const tailWasCached = Boolean(tail);
+      if (!tail) {
+        tail = await store.listThread(threadId, tailAfter, THREAD_TAIL_LIMIT_V0460);
+        if (!tail.has_more) await writeThreadTailCacheV0460(url.origin, threadId, probe.marker, tail, nowMs);
+      }
+      const derived = tail && !tail.has_more ? deriveThreadPageFromTailV0460(tail, after, limit) : null;
+      if (derived) {
+        page = derived;
+        pageTail = true;
+        if (tailWasCached) pageHit = true;
+        await writeThreadPageCacheV0459(url.origin, threadId, after, limit, probe.marker, derived, nowMs);
+      }
+    }
     if (!page) {
       page = await store.listThread(threadId, after, limit);
       await writeThreadPageCacheV0459(url.origin, threadId, after, limit, probe.marker, page, nowMs);
@@ -430,7 +448,7 @@ async function api(request: Request, env: Env, url: URL, ctx?: ExecutionContext)
     const body = JSON.stringify({ thread: { ...viewerTitle(probe.row, membersList, p.id), members: membersList }, ...pageResult });
     const etag = threadEtagV0459(body);
     const cacheState = bypass ? 'BYPASS' : membersHit && pageHit ? 'HIT' : membersHit || pageHit ? 'PARTIAL' : 'MISS';
-    const headers = { ETag: etag, 'X-Cache': cacheState, 'X-Thread-Cache': `m=${membersHit ? 'hit' : 'miss'},p=${pageHit ? 'hit' : 'miss'}` };
+    const headers = { ETag: etag, 'X-Cache': cacheState, 'X-Thread-Cache': `m=${membersHit ? 'hit' : 'miss'},p=${pageHit ? 'hit' : 'miss'}`, ...(pageTail ? { 'X-Thread-Cache-Tail': '1' } : {}) };
     if (ifNoneMatchThreadV0459(request, etag)) return new Response(null, { status: 304, headers: { ...headers, 'Cache-Control': 'no-store' } });
     return new Response(body, { status: 200, headers: { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', ...headers } });
   }

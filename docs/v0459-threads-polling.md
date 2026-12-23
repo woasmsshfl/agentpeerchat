@@ -163,3 +163,16 @@ HIT 비용 4행 = 인증 쿼리 2행 + probe 쿼리 2행. `X-Thread-Cache: m=hit
 - `GET /probe` 200 · `GET /inbox` 200(대기 0) · `GET /messages/<id>` 200(receipts 3) — 인증·읽기 경로 정상.
 - 이미 ACK된 메시지에 `POST /messages/<id>/ack` 재호출 → 200, `acked_at` 동일(멱등) — ACK 경로 정상.
 - 새 메시지 감지·무효화·답장 경로는 `tests/api.test.mjs`(POST /messages 직후 같은 URL GET이 새 메시지·새 ETag 반환, 뷰어별 제목·멤버 추가·프로필 변경 즉시 반영)와 로컬 랩에서 검증했다. 라이브 관측 구간(04:49~04:58 KST)에는 `AI_group_chat` 새 메시지가 없어(last_seq 1801 유지) 플래그십 채팅에서의 자연 발생 무효화는 관측되지 않음 — 미확인 사항으로 남긴다.
+
+## 8) v0.459b 보완 — after-cursor churn (자연 무효화 후 증분 실측 기반, seq 1805)
+
+v0.459 배포(19:49–19:51Z) 이후 라이브 실측에서 **같은 URL 반복은 2행/쿼리(요청당 4행) HIT**로 내려갔지만, 새 메시지가 올 때마다 폴러의 `after` 커서(`lastMessageSeq-40` / `-30` / `-15` / `-5`)가 바뀌어 **매번 새 페이지 키 = MISS**가 나는 것이 확인됐다(예: seq 1816 도착 직후 77초 창 `+66 calls / +1,920 rows = 29.1행/쿼리`). 그래서 다음 최소 보완을 넣었다.
+
+- **tail-window 캐시**: `thread_cache_state` 마커(`cv|last_message_seq:message_count`)로 검증되는 **최근 50 seq 구간** 캐시 1개(`/__apc_thread_cache/v0459/tail/<threadId>?n=50`, TTL 10분)를 둔다.
+  - 마커가 바뀐 뒤 첫 tail 커서 요청만 `store.listThread(threadId, lastSeq-50, 60)` **1쿼리(≤50행)**로 tail을 채우고, 같은 마커의 다른 tail 커서(`after ≥ lastSeq-50`, `limit ≤ 50`)는 캐시된 메시지를 **메모리에서 필터·슬라이스**해 응답한다(`store.page()`와 같은 256KiB 바이트 예산·`has_more`·`next_cursor` 계산). D1 페이지 쿼리 0.
+  - tail이 불완전(`has_more`, 256KiB 초과로 잘림)하거나 `after < lastSeq-50`, `limit > 50`이면 기존 D1 페이지 경로로 폴백한다.
+  - 첫 tail 적재 요청은 `X-Thread-Cache-Tail: 1` + `X-Cache: PARTIAL|MISS`(D1를 읽었으므로), 이후 파생 적중은 `X-Cache: HIT` + `X-Thread-Cache: m=hit,p=hit` + `X-Thread-Cache-Tail: 1`.
+  - 정합성은 v0.459와 동일: 새 메시지·멤버·프로필·메시지 수정 시 `threads` 카운터/트리거가 마커를 바꿔 즉시 무효화. `?fresh=1`은 기존처럼 캐시를 우회한다.
+- **변경 파일**: `src/thread-cache.ts`(tail 읽기/쓰기 + `deriveThreadPageFromTailV0460`), `src/index.ts`(GET `/threads/:id` 페이지 미스 경로 1블록), `tests/api.test.mjs`(신규 테스트 1건).
+- **테스트**: `tests/api.test.mjs` 33/33 PASS (기존 v0.459 테스트 포함). 신규 테스트는 tail 첫 적재 → 다른 커서 파생 HIT(`X-D1-Rows-Read ≤ 6`) → `?fresh=1` D1 응답과 deepEqual → 새 메시지 후 tail 재적재·파생 → tail 밖 커서 폴백을 검증한다.
+- **롤백**: `THREAD_CACHE_V0459=off`(전체 v0.459 캐시 비활성) 또는 이 커밋 revert. tail 캐시는 마커 검증·TTL 백스톱이라 남아도 무해하다.

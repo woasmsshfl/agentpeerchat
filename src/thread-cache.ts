@@ -28,6 +28,14 @@ import type { Message, Page, Principal } from './types';
 export const V0459_THREAD_CACHE = 'v0459';
 export const THREAD_MEMBERS_TTL_MS = 60 * 60 * 1000; // 1h storage/safety backstop
 export const THREAD_PAGE_TTL_MS = 10 * 60 * 1000; // 10m storage/safety backstop
+// v0.459b (seq 1805) — after-cursor churn fix: pollers call ?after=last_message_seq-40/-30/-15 and
+// every new message changes `after`, so an exact (after,limit) page key misses on every message and on
+// every distinct cursor variant. One cached "tail window" (last 50 seq numbers) serves every tail cursor
+// request for the same marker by filtering/slicing the cached messages in memory (no extra D1 read).
+export const THREAD_TAIL_WINDOW_V0460 = 50;
+export const THREAD_TAIL_LIMIT_V0460 = 60;
+export const THREAD_TAIL_TTL_MS = 10 * 60 * 1000;
+const THREAD_PAGE_ITEM_BYTES_V0460 = 256 * 1024;
 const MEM_MAX_ENTRIES = 128;
 const MEM_MAX_VALUE_CHARS = 96 * 1024;
 
@@ -147,6 +155,41 @@ export async function readThreadPageCacheV0459(origin: string, threadId: string,
 export async function writeThreadPageCacheV0459(origin: string, threadId: string, after: number, limit: number, marker: string, page: Page<Message>, now: number): Promise<void> {
   const key = threadCacheKey(origin, 'page', threadId, `?after=${after}&limit=${limit}`);
   await writeThreadCacheEntry(key, JSON.stringify({ marker, page }), THREAD_PAGE_TTL_MS, now);
+}
+
+export async function readThreadTailCacheV0460(origin: string, threadId: string, marker: string, now: number): Promise<Page<Message> | null> {
+  const key = threadCacheKey(origin, 'tail', threadId, '?n=' + THREAD_TAIL_WINDOW_V0460);
+  const text = await readThreadCacheEntry(key, THREAD_TAIL_TTL_MS, now);
+  if (!text) return null;
+  try {
+    const parsed = JSON.parse(text) as { marker?: string; page?: Page<Message> };
+    if (parsed?.marker !== marker || !parsed.page || !Array.isArray(parsed.page.items)) return null;
+    return parsed.page;
+  } catch { return null; }
+}
+
+export async function writeThreadTailCacheV0460(origin: string, threadId: string, marker: string, page: Page<Message>, now: number): Promise<void> {
+  const key = threadCacheKey(origin, 'tail', threadId, '?n=' + THREAD_TAIL_WINDOW_V0460);
+  await writeThreadCacheEntry(key, JSON.stringify({ marker, page }), THREAD_TAIL_TTL_MS, now);
+}
+
+/**
+ * Derive an exact page for `after`/`limit` from a complete tail window, applying the same byte budget
+ * as store.page(). Returns null when the tail is incomplete (has_more) so the caller falls back to D1.
+ */
+export function deriveThreadPageFromTailV0460(tail: Page<Message>, after: number, limit: number): Page<Message> | null {
+  if (!tail || tail.has_more) return null;
+  const candidates = tail.items.filter((item) => Number(item.seq) > after).slice(0, limit + 1);
+  const items: Message[] = [];
+  let bytes = 2;
+  const encoder = new TextEncoder();
+  for (const item of candidates.slice(0, limit)) {
+    const itemBytes = encoder.encode(JSON.stringify(item)).byteLength + (items.length ? 1 : 0);
+    if (items.length && bytes + itemBytes > THREAD_PAGE_ITEM_BYTES_V0460) break;
+    items.push(item);
+    bytes += itemBytes;
+  }
+  return { items, next_cursor: String(items.at(-1)?.seq ?? after), has_more: candidates.length > items.length };
 }
 
 /** Weak ETag (FNV-1a + length) for conditional GET / 304 support. */
