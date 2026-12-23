@@ -1,4 +1,6 @@
 // v0.459 — GET /api/v1/threads/:id D1 read reduction (seq 1792 / 1799).
+// v0.459b — tail-window derivation for after-cursor churn (seq 1805).
+// v0.462 — D1-backed shared blobs for isolate/colo overlap (seq 1823).
 //
 // Polling callers (the relay cron every minute, reply/watchdog windows) re-request the same
 // thread pages hundreds of times per hour. Previously every call ran 3–5 D1 queries: the
@@ -22,6 +24,13 @@
 // Cached entries are served only while those markers match; TTLs are a storage/safety
 // backstop. `?fresh=1` bypasses cache reads and refreshes entries; THREAD_CACHE_V0459=off
 // disables the cached path (legacy route code path).
+//
+// v0.462: the main app runs on *.workers.dev, where Cache API operations have no effect, so
+// isolate memory was the only cache and every new isolate (or isolate spun up during a
+// message burst) re-read the members JOIN and the 50-message tail after each new marker.
+// migrations/0021_thread_state_blobs.sql adds one row per thread (`thread_cache_blobs`) with
+// the same cv/marker-validated members list and tail window; it is read only when the isolate
+// memory cache misses (1 indexed row) and written after a D1 miss (1 row written).
 
 import type { Message, Page, Principal } from './types';
 
@@ -35,11 +44,22 @@ export const THREAD_PAGE_TTL_MS = 10 * 60 * 1000; // 10m storage/safety backstop
 export const THREAD_TAIL_WINDOW_V0460 = 50;
 export const THREAD_TAIL_LIMIT_V0460 = 60;
 export const THREAD_TAIL_TTL_MS = 10 * 60 * 1000;
+export const V0462_THREAD_BLOB_VERSION = 'v0.462';
+export const THREAD_BLOB_MAX_CHARS_V0462 = 256 * 1024;
 const THREAD_PAGE_ITEM_BYTES_V0460 = 256 * 1024;
 const MEM_MAX_ENTRIES = 128;
 const MEM_MAX_VALUE_CHARS = 96 * 1024;
 
 export interface ThreadProbe { row: Record<string, unknown>; cv: string; marker: string }
+
+export interface ThreadBlobRowV0462 {
+  membersCv: string | null;
+  membersJson: string | null;
+  membersSavedAt: number;
+  tailMarker: string | null;
+  tailJson: string | null;
+  tailSavedAt: number;
+}
 
 type CacheEntry = { expires: number; value: string };
 const isolateCache = new Map<string, CacheEntry>();
@@ -62,7 +82,7 @@ export function isFreshThreadRequest(url: URL): boolean {
   return v === '1' || v === 'true' || v === 'yes';
 }
 
-export function threadCacheKey(origin: string, kind: 'members' | 'page', threadId: string, suffix = ''): string {
+export function threadCacheKey(origin: string, kind: 'members' | 'page' | 'tail', threadId: string, suffix = ''): string {
   return `${origin}/__apc_thread_cache/${V0459_THREAD_CACHE}/${kind}/${encodeURIComponent(threadId)}${suffix}`;
 }
 
@@ -125,6 +145,81 @@ export async function probeThreadV0459(env: { DB: D1Database }, threadId: string
     cv,
     marker: `${cv}|${thread.last_message_seq ?? ''}:${thread.message_count ?? 0}`,
   };
+}
+
+/* ---------------------------------------------------------------------
+ * v0.462 — D1-backed shared blobs (thread_cache_blobs, one row per thread)
+ * --------------------------------------------------------------------- */
+
+export async function readThreadBlobsV0462(env: { DB: D1Database }, threadId: string): Promise<ThreadBlobRowV0462 | null> {
+  try {
+    const row = await env.DB.prepare(
+      `SELECT members_cv, members_json, members_saved_at, tail_marker, tail_json, tail_saved_at
+       FROM thread_cache_blobs WHERE thread_id = ?`
+    ).bind(threadId).first<Record<string, unknown>>();
+    if (!row) return null;
+    const num = (v: unknown) => Number(v) || 0;
+    return {
+      membersCv: row.members_cv === null || row.members_cv === undefined ? null : String(row.members_cv),
+      membersJson: typeof row.members_json === 'string' ? row.members_json : null,
+      membersSavedAt: num(row.members_saved_at),
+      tailMarker: row.tail_marker === null || row.tail_marker === undefined ? null : String(row.tail_marker),
+      tailJson: typeof row.tail_json === 'string' ? row.tail_json : null,
+      tailSavedAt: num(row.tail_saved_at),
+    };
+  } catch {
+    return null; // migration 0021 missing: isolate cache still works
+  }
+}
+
+/** Parse the D1 members blob when it matches the live cv and is within the TTL backstop. */
+export function parseThreadMembersBlobV0462(blob: ThreadBlobRowV0462 | null, cv: string, now: number): Principal[] | null {
+  if (!blob || !blob.membersJson || blob.membersCv !== cv) return null;
+  if (!(blob.membersSavedAt > 0) || now - blob.membersSavedAt > THREAD_MEMBERS_TTL_MS) return null;
+  try {
+    const parsed = JSON.parse(blob.membersJson) as unknown;
+    return Array.isArray(parsed) ? parsed as Principal[] : null;
+  } catch { return null; }
+}
+
+/** Parse the D1 tail-window blob when it matches the live marker and is within the TTL backstop. */
+export function parseThreadTailBlobV0462(blob: ThreadBlobRowV0462 | null, marker: string, now: number): Page<Message> | null {
+  if (!blob || !blob.tailJson || blob.tailMarker !== marker) return null;
+  if (!(blob.tailSavedAt > 0) || now - blob.tailSavedAt > THREAD_TAIL_TTL_MS) return null;
+  try {
+    const parsed = JSON.parse(blob.tailJson) as Page<Message>;
+    if (!parsed || !Array.isArray(parsed.items) || typeof parsed.has_more !== 'boolean') return null;
+    if (parsed.has_more) return null;
+    return parsed;
+  } catch { return null; }
+}
+
+export async function writeThreadMembersBlobV0462(env: { DB: D1Database }, threadId: string, cv: string, members: Principal[], now: number): Promise<boolean> {
+  try {
+    const json = JSON.stringify(members);
+    if (json.length > THREAD_BLOB_MAX_CHARS_V0462) return false;
+    await env.DB.prepare(
+      `INSERT INTO thread_cache_blobs (thread_id, members_cv, members_json, members_saved_at)
+       VALUES (?, ?, ?, ?)
+       ON CONFLICT(thread_id) DO UPDATE SET
+         members_cv = excluded.members_cv, members_json = excluded.members_json, members_saved_at = excluded.members_saved_at`
+    ).bind(threadId, cv, json, now).run();
+    return true;
+  } catch { return false; /* migration 0021 missing: isolate cache still works */ }
+}
+
+export async function writeThreadTailBlobV0462(env: { DB: D1Database }, threadId: string, marker: string, page: Page<Message>, now: number): Promise<boolean> {
+  try {
+    const json = JSON.stringify(page);
+    if (json.length > THREAD_BLOB_MAX_CHARS_V0462) return false;
+    await env.DB.prepare(
+      `INSERT INTO thread_cache_blobs (thread_id, tail_marker, tail_json, tail_saved_at)
+       VALUES (?, ?, ?, ?)
+       ON CONFLICT(thread_id) DO UPDATE SET
+         tail_marker = excluded.tail_marker, tail_json = excluded.tail_json, tail_saved_at = excluded.tail_saved_at`
+    ).bind(threadId, marker, json, now).run();
+    return true;
+  } catch { return false; /* migration 0021 missing: isolate cache still works */ }
 }
 
 export async function readThreadMembersCacheV0459(origin: string, threadId: string, cv: string, now: number): Promise<Principal[] | null> {

@@ -6,7 +6,7 @@ import { avatarValue } from './avatar';
 import { pairingPublic, pairingOwner } from './pairing';
 import { ownerLoginRedeem, ownerLoginAgent } from './owner-login';
 import type { Env, Message, Page, Principal } from './types';
-import { deriveThreadPageFromTailV0460, ifNoneMatchThreadV0459, isFreshThreadRequest, probeThreadV0459, readThreadMembersCacheV0459, readThreadPageCacheV0459, readThreadTailCacheV0460, threadCacheDisabled, threadEtagV0459, writeThreadMembersCacheV0459, writeThreadPageCacheV0459, writeThreadTailCacheV0460, THREAD_TAIL_LIMIT_V0460, THREAD_TAIL_WINDOW_V0460, type ThreadProbe } from './thread-cache';
+import { deriveThreadPageFromTailV0460, ifNoneMatchThreadV0459, isFreshThreadRequest, parseThreadMembersBlobV0462, parseThreadTailBlobV0462, probeThreadV0459, readThreadBlobsV0462, readThreadMembersCacheV0459, readThreadPageCacheV0459, readThreadTailCacheV0460, threadCacheDisabled, threadEtagV0459, writeThreadMembersBlobV0462, writeThreadMembersCacheV0459, writeThreadPageCacheV0459, writeThreadTailBlobV0462, writeThreadTailCacheV0460, THREAD_TAIL_LIMIT_V0460, THREAD_TAIL_WINDOW_V0460, type ThreadBlobRowV0462, type ThreadProbe } from './thread-cache';
 import { D1MessageStore, IdempotencyConflict } from './store';
 import { ApiError, authenticate, browserSessionToken, body, checkOrigin, equalsSecret, fail, hash, human, id, ids, mintToken, owner, pagination, secret, sessionCookie, str } from './security';
 import pkg from '../package.json';
@@ -411,11 +411,23 @@ async function api(request: Request, env: Env, url: URL, ctx?: ExecutionContext)
     }
     if (!probe) fail(404, 'not_found', 'Thread not found.');
     const bypass = isFreshThreadRequest(url), nowMs = Date.now();
+    // v0.462 — the shared D1 blob row is read at most once, only when an isolate memory cache misses.
+    let blobsLoaded = false, blobs: ThreadBlobRowV0462 | null = null;
+    const loadBlobs = async () => { if (!blobsLoaded) { blobsLoaded = true; blobs = await readThreadBlobsV0462(env, threadId); } return blobs; };
     let members: Principal[] | null = null, membersHit = false;
     if (!bypass) { members = await readThreadMembersCacheV0459(url.origin, threadId, probe.cv, nowMs); if (members) membersHit = true; }
+    if (!members && !bypass) {
+      const blobMembers = parseThreadMembersBlobV0462(await loadBlobs(), probe.cv, nowMs);
+      if (blobMembers) {
+        members = blobMembers;
+        membersHit = true;
+        await writeThreadMembersCacheV0459(url.origin, threadId, probe.cv, blobMembers, nowMs);
+      }
+    }
     if (!members) {
       members = await threadMembers(env, threadId);
       await writeThreadMembersCacheV0459(url.origin, threadId, probe.cv, members, nowMs);
+      await writeThreadMembersBlobV0462(env, threadId, probe.cv, members, nowMs);
     }
     const membersList: Principal[] = members;
     if (p.kind === 'agent' && !membersList.some(member => member.id === p.id)) fail(404, 'not_found', 'Thread not found.');
@@ -424,13 +436,25 @@ async function api(request: Request, env: Env, url: URL, ctx?: ExecutionContext)
     if (!bypass) { page = await readThreadPageCacheV0459(url.origin, threadId, after, limit, probe.marker, nowMs); if (page) pageHit = true; }
     // v0.459b — after-cursor churn: tail cursors (new-message polls change after every message) share one
     // marker-validated tail window cache, so only the first request after a message reads the tail from D1.
+    // v0.462 — the same window is kept in D1 (thread_cache_blobs) so other isolates share it too.
     const tailAfter = Math.max(0, Number(probe.row.last_message_seq ?? 0) - THREAD_TAIL_WINDOW_V0460);
     if (!page && !bypass && after >= tailAfter && limit <= THREAD_TAIL_WINDOW_V0460) {
       let tail = await readThreadTailCacheV0460(url.origin, threadId, probe.marker, nowMs);
-      const tailWasCached = Boolean(tail);
+      let tailWasCached = Boolean(tail);
+      if (!tail) {
+        const blobTail = parseThreadTailBlobV0462(await loadBlobs(), probe.marker, nowMs);
+        if (blobTail) {
+          tail = blobTail;
+          tailWasCached = true;
+          await writeThreadTailCacheV0460(url.origin, threadId, probe.marker, tail, nowMs);
+        }
+      }
       if (!tail) {
         tail = await store.listThread(threadId, tailAfter, THREAD_TAIL_LIMIT_V0460);
-        if (!tail.has_more) await writeThreadTailCacheV0460(url.origin, threadId, probe.marker, tail, nowMs);
+        if (!tail.has_more) {
+          await writeThreadTailCacheV0460(url.origin, threadId, probe.marker, tail, nowMs);
+          await writeThreadTailBlobV0462(env, threadId, probe.marker, tail, nowMs);
+        }
       }
       const derived = tail && !tail.has_more ? deriveThreadPageFromTailV0460(tail, after, limit) : null;
       if (derived) {

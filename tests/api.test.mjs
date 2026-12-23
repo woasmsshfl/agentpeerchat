@@ -879,3 +879,95 @@ test('v0.459b tail-window page cache: after-cursor churn after new messages is s
   assert.equal(olderNext.status, 200);
   assert.ok(olderNext.data.items[0].seq > older.data.items.at(-1).seq);
 });
+
+test('v0.462 thread_cache_blobs shares marker-validated members/tail across isolates without D1 page reads', async () => {
+  // A distinct origin makes both the isolate cache key and the Cache API key miss, which models a
+  // second Worker isolate/colo in production (*.workers.dev has no functional Cache API).
+  const isoCall = async (host, path, { method = 'GET', key = ownerKey, body, idempotency } = {}) => {
+    const response = await mf.dispatchFetch(`https://${host}/api/v1${path}`, {
+      method, headers: { ...(key ? { Authorization: `Bearer ${key}` } : {}),
+        ...(body === undefined ? {} : { 'Content-Type': 'application/json' }),
+        ...(idempotency ? { 'Idempotency-Key': idempotency } : {}) },
+      body: body === undefined ? undefined : JSON.stringify(body),
+    });
+    return { status: response.status, data: await response.json(), headers: response.headers };
+  };
+
+  // 1. Migration 0021 created the shared blob table.
+  const table = await db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'thread_cache_blobs'").first();
+  assert.equal(table?.name, 'thread_cache_blobs');
+
+  const aKey = (await call('/tokens', { method: 'POST', body: { principal_id: a.id, label: 'v462 a' } })).data.token.token;
+  const bKey = (await call('/tokens', { method: 'POST', body: { principal_id: b.id, label: 'v462 b' } })).data.token.token;
+  const cKey = (await call('/tokens', { method: 'POST', body: { principal_id: c.id, label: 'v462 c' } })).data.token.token;
+  const thread = (await call('/threads', { method: 'POST', key: aKey, body: { title: 'v0.462 blob fixture', members: [b.id] } })).data.thread;
+  const post = (key, idem, content) => call('/messages', { method: 'POST', key, idempotency: idem, body: { thread_id: thread.id, type: 'text', content } });
+  let lastSeq = 0;
+  for (let i = 1; i <= 4; i++) {
+    const r = await post(i % 2 ? aKey : bKey, `v462-seed-${i}`, `blob seed ${i}`);
+    assert.equal(r.status, 201);
+    lastSeq = r.data.message.seq;
+  }
+  const tailUrl = (after) => `/threads/${thread.id}?after=${Math.max(0, after)}&limit=50`;
+
+  // 2. First isolate fills D1 source and writes the members + tail blobs.
+  const first = await isoCall('iso-a.test', tailUrl(lastSeq - 40), { key: aKey });
+  assert.equal(first.status, 200);
+  assert.equal(first.headers.get('x-cache'), 'MISS');
+  assert.equal(first.data.items.length, 4);
+  const blob = await db.prepare('SELECT members_cv, length(members_json) AS mj, tail_marker, length(tail_json) AS tj FROM thread_cache_blobs WHERE thread_id = ?').bind(thread.id).first();
+  assert.ok(blob?.members_cv && blob.mj > 0 && blob.tail_marker && blob.tj > 0, 'members and tail blobs are stored in D1');
+
+  // 3. A second isolate (fresh origin → no memory/edge cache) serves the same tail from the D1 blob:
+  //    no member JOIN and no 50-message page read — only auth + probe + one blob row.
+  const second = await isoCall('iso-b.test', tailUrl(lastSeq - 15), { key: aKey });
+  assert.equal(second.status, 200);
+  assert.equal(second.headers.get('x-cache'), 'HIT');
+  assert.equal(second.headers.get('x-thread-cache'), 'm=hit,p=hit');
+  assert.equal(second.headers.get('x-thread-cache-tail'), '1');
+  assert.ok(Number(second.headers.get('x-d1-rows-read')) <= 6, `cross-isolate tail hit stays at auth+probe+blob rows (got ${second.headers.get('x-d1-rows-read')})`);
+  assert.deepEqual(second.data.items.map(m => m.id), first.data.items.slice(-4).map(m => m.id));
+
+  // 4. A new message moves the marker: the stale tail blob is ignored, the new tail is read once and
+  //    stored back, and the next isolate derives from the fresh blob with the new message included.
+  const added = await post(aKey, 'v462-new-message', 'fresh blob message');
+  assert.equal(added.status, 201);
+  const lastSeq2 = added.data.message.seq;
+  const afterMsg = await isoCall('iso-c.test', tailUrl(lastSeq2 - 30), { key: aKey });
+  assert.equal(afterMsg.status, 200);
+  assert.equal(afterMsg.data.items.at(-1).id, added.data.message.id);
+  assert.notEqual(afterMsg.headers.get('x-cache'), 'HIT');
+  assert.ok(Number(afterMsg.headers.get('x-d1-rows-read')) > 4, 'the marker change forces one D1 tail read');
+  const afterMsgOtherIsolate = await isoCall('iso-d.test', tailUrl(lastSeq2 - 10), { key: aKey });
+  assert.equal(afterMsgOtherIsolate.status, 200);
+  assert.equal(afterMsgOtherIsolate.headers.get('x-cache'), 'HIT');
+  assert.equal(afterMsgOtherIsolate.headers.get('x-thread-cache-tail'), '1');
+  assert.ok(Number(afterMsgOtherIsolate.headers.get('x-d1-rows-read')) <= 6);
+  assert.equal(afterMsgOtherIsolate.data.items.at(-1).id, added.data.message.id);
+
+  // 5. Members blob is invalidated immediately by a member add (cv changes) — no stale participant list.
+  const addedMember = await call(`/threads/${thread.id}/members`, { method: 'POST', key: aKey, body: { members: [c.id] } });
+  assert.equal(addedMember.status, 200);
+  const afterMember = await isoCall('iso-e.test', tailUrl(lastSeq2 - 30), { key: cKey });
+  assert.equal(afterMember.status, 200);
+  assert.ok(afterMember.data.thread.members.some(m => m.id === c.id), 'new member is served from the refreshed members list');
+
+  // 6. ?fresh=1 still bypasses the cached blobs and reads D1.
+  const fresh = await isoCall('iso-f.test', `${tailUrl(lastSeq2 - 30)}&fresh=1`, { key: aKey });
+  assert.equal(fresh.status, 200);
+  assert.equal(fresh.headers.get('x-cache'), 'BYPASS');
+  assert.equal(fresh.data.items.at(-1).id, added.data.message.id);
+
+  // 7. Old-schema fallback: without the 0021 table the route still serves D1 data (isolate cache only).
+  await db.exec('DROP TABLE thread_cache_blobs');
+  try {
+    const legacy = await isoCall('iso-g.test', tailUrl(lastSeq2 - 30), { key: aKey });
+    assert.equal(legacy.status, 200);
+    assert.equal(legacy.data.items.at(-1).id, added.data.message.id);
+    assert.equal(legacy.data.thread.members.length, afterMember.data.thread.members.length);
+    const legacyAgain = await isoCall('iso-g.test', tailUrl(lastSeq2 - 30), { key: aKey });
+    assert.equal(legacyAgain.headers.get('x-cache'), 'HIT');
+  } finally {
+    await db.exec((await readFile('migrations/0021_thread_state_blobs.sql', 'utf8')).replaceAll('\n', ' '));
+  }
+});
