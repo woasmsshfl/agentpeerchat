@@ -6,7 +6,7 @@ import { avatarValue } from './avatar';
 import { pairingPublic, pairingOwner } from './pairing';
 import { ownerLoginRedeem, ownerLoginAgent } from './owner-login';
 import type { Env, Message, Page, Principal } from './types';
-import { deriveThreadPageFromTailV0460, ifNoneMatchThreadV0459, isFreshThreadRequest, parseThreadMembersBlobV0462, parseThreadTailBlobV0462, probeThreadV0459, readThreadBlobsV0462, readThreadMembersCacheV0459, readThreadPageBlobV0462, readThreadPageCacheV0459, readThreadTailCacheV0460, threadCacheDisabled, threadEtagV0459, writeThreadMembersBlobV0462, writeThreadMembersCacheV0459, writeThreadPageBlobV0462, writeThreadPageCacheV0459, writeThreadTailBlobV0462, writeThreadTailCacheV0460, THREAD_TAIL_LIMIT_V0460, THREAD_TAIL_WINDOW_V0460, type ThreadBlobRowV0462, type ThreadProbe } from './thread-cache';
+import { deriveThreadPageFromTailV0460, ifNoneMatchThreadV0459, isFreshThreadRequest, listParticipantsV0463, parseMessageRecipientsV0463, parseThreadMembersBlobV0462, parseThreadTailBlobV0462, probeThreadV0459, readThreadBlobsV0462, readThreadMembersBlobsV0463, readThreadMembersCacheV0459, readThreadPageBlobV0462, readThreadPageCacheV0459, readThreadSenderCountsV0463, readThreadTailCacheV0460, threadCacheDisabled, threadEtagV0459, writeThreadMembersBlobV0462, writeThreadMembersCacheV0459, writeThreadPageBlobV0462, writeThreadPageCacheV0459, writeThreadTailBlobV0462, writeThreadTailCacheV0460, THREAD_MEMBERS_TTL_MS, THREAD_TAIL_LIMIT_V0460, THREAD_TAIL_WINDOW_V0460, type ThreadBlobRowV0462, type ThreadProbe } from './thread-cache';
 import { D1MessageStore, IdempotencyConflict } from './store';
 import { ApiError, authenticate, browserSessionToken, body, checkOrigin, equalsSecret, fail, hash, human, id, ids, mintToken, owner, pagination, secret, sessionCookie, str } from './security';
 import pkg from '../package.json';
@@ -331,17 +331,83 @@ async function api(request: Request, env: Env, url: URL, ctx?: ExecutionContext)
     // Thread pagination uses rowid cursors; messages have a separate global sequence.
     // threads.message_count and thread_sender_counts (v0.454, maintained by triggers on
     // messages) keep this page free of any per-thread COUNT(*) over messages.
-    const { results } = await env.DB.prepare(`WITH page AS (
-        SELECT t.rowid AS cursor, t.* FROM threads t WHERE t.rowid > ? ${p.kind === 'agent' ? 'AND EXISTS (SELECT 1 FROM thread_members tm WHERE tm.thread_id = t.id AND tm.principal_id = ?)' : ''}
-        ORDER BY t.rowid ASC LIMIT ?
-      )
-      SELECT p.*,
-      (SELECT json_group_array(json_object('id', pm.id, 'name', pm.name, 'kind', pm.kind, 'avatar', pm.avatar, 'sent_count', COALESCE(sc.sent_count, 0))) FROM thread_members tm JOIN principals pm ON pm.id = tm.principal_id LEFT JOIN thread_sender_counts sc ON sc.thread_id = tm.thread_id AND sc.sender_id = pm.id WHERE tm.thread_id = p.id) AS participants,
-      CASE WHEN m.seq IS NULL THEN NULL ELSE json_object('type', m.type, 'content', json(m.content), 'sender_id', m.sender_id, 'created_at', m.created_at) END AS last_message
-      FROM page p LEFT JOIN messages m ON m.seq = p.last_message_seq
-      ORDER BY p.cursor ASC`).bind(after, ...(p.kind === 'agent' ? [p.id] : []), limit + 1).all<{ cursor: number; last_message: string | null }>();
-    const items = results.slice(0, limit).map(row => { const item = { ...row, last_message: row.last_message ? JSON.parse(row.last_message) : null, participants: JSON.parse((row as unknown as { participants: string }).participants) }; return viewerTitle(item, item.participants, p.id); });
-    return json({ items, next_cursor: String(items.at(-1)?.cursor ?? after), has_more: results.length > limit });
+    const legacyList = async () => {
+      const { results } = await env.DB.prepare(`WITH page AS (
+          SELECT t.rowid AS cursor, t.* FROM threads t WHERE t.rowid > ? ${p.kind === 'agent' ? 'AND EXISTS (SELECT 1 FROM thread_members tm WHERE tm.thread_id = t.id AND tm.principal_id = ?)' : ''}
+          ORDER BY t.rowid ASC LIMIT ?
+        )
+        SELECT p.*,
+        (SELECT json_group_array(json_object('id', pm.id, 'name', pm.name, 'kind', pm.kind, 'avatar', pm.avatar, 'sent_count', COALESCE(sc.sent_count, 0))) FROM thread_members tm JOIN principals pm ON pm.id = tm.principal_id LEFT JOIN thread_sender_counts sc ON sc.thread_id = tm.thread_id AND sc.sender_id = pm.id WHERE tm.thread_id = p.id) AS participants,
+        CASE WHEN m.seq IS NULL THEN NULL ELSE json_object('type', m.type, 'content', json(m.content), 'sender_id', m.sender_id, 'created_at', m.created_at) END AS last_message
+        FROM page p LEFT JOIN messages m ON m.seq = p.last_message_seq
+        ORDER BY p.cursor ASC`).bind(after, ...(p.kind === 'agent' ? [p.id] : []), limit + 1).all<{ cursor: number; id: string; last_message: string | null }>();
+      const items = results.slice(0, limit).map(row => { const item = { ...row, last_message: row.last_message ? JSON.parse(row.last_message) : null, participants: JSON.parse((row as unknown as { participants: string }).participants) }; return viewerTitle(item, item.participants, p.id); });
+      return json({ items, next_cursor: String(items.at(-1)?.cursor ?? after), has_more: results.length > limit });
+    };
+    // v0.463 (seq 1855) — participants are rebuilt from the cv-validated members blob
+    // (thread_cache_blobs, shared with GET /threads/:id) plus one thread_sender_counts query,
+    // instead of joining thread_members × principals for every member on every call.
+    // Falls back to the original single query when 0020/0021 are absent or the cache flag is off.
+    if (threadCacheDisabled(env)) return legacyList();
+    try {
+      const cvRow = await env.DB.prepare(`SELECT principals_version || ':' || members_version || ':' || messages_version AS cv FROM thread_cache_state WHERE id = 1`).first<{ cv?: string }>();
+      const cv = String(cvRow?.cv ?? '0:0:0');
+      const { results } = await env.DB.prepare(`WITH page AS (
+          SELECT t.rowid AS cursor, t.* FROM threads t WHERE t.rowid > ? ${p.kind === 'agent' ? 'AND EXISTS (SELECT 1 FROM thread_members tm WHERE tm.thread_id = t.id AND tm.principal_id = ?)' : ''}
+          ORDER BY t.rowid ASC LIMIT ?
+        )
+        SELECT p.*,
+        CASE WHEN m.seq IS NULL THEN NULL ELSE json_object('type', m.type, 'content', json(m.content), 'sender_id', m.sender_id, 'created_at', m.created_at) END AS last_message
+        FROM page p LEFT JOIN messages m ON m.seq = p.last_message_seq
+        ORDER BY p.cursor ASC`).bind(after, ...(p.kind === 'agent' ? [p.id] : []), limit + 1).all<{ cursor: number; id: string; last_message: string | null }>();
+      const page = results.slice(0, limit);
+      const nowMs = Date.now();
+      const ids = page.map(row => String(row.id));
+      const blobs = await readThreadMembersBlobsV0463(env, ids);
+      const counts = await readThreadSenderCountsV0463(env, ids);
+      const membersById = new Map<string, Principal[]>();
+      const missing: string[] = [];
+      for (const id of ids) {
+        const blob = blobs.get(id);
+        let members: Principal[] | null = null;
+        if (blob && blob.cv === cv && blob.savedAt > 0 && nowMs - blob.savedAt <= THREAD_MEMBERS_TTL_MS) {
+          try { const parsed = JSON.parse(blob.json) as unknown; if (Array.isArray(parsed)) members = parsed as Principal[]; } catch { members = null; }
+        }
+        if (members) membersById.set(id, members); else missing.push(id);
+      }
+      if (missing.length) {
+        const { results: memberRows } = await env.DB.prepare(
+          `SELECT tm.thread_id AS __thread_id, p.* FROM thread_members tm JOIN principals p ON p.id = tm.principal_id
+           WHERE tm.thread_id IN (${missing.map(() => '?').join(',')}) ORDER BY p.created_at, p.id`
+        ).bind(...missing).all<Record<string, unknown>>();
+        const grouped = new Map<string, Principal[]>();
+        for (const row of memberRows) {
+          const { __thread_id, ...member } = row;
+          const threadId = String(__thread_id);
+          const list = grouped.get(threadId) ?? [];
+          list.push(member as unknown as Principal);
+          grouped.set(threadId, list);
+        }
+        for (const id of missing) {
+          const members = grouped.get(id) ?? [];
+          membersById.set(id, members);
+          await writeThreadMembersBlobV0462(env, id, cv, members, nowMs);
+        }
+      }
+      const items = page.map(row => {
+        const id = String(row.id);
+        const item = {
+          ...row,
+          last_message: row.last_message ? JSON.parse(row.last_message) : null,
+          participants: listParticipantsV0463(membersById.get(id) ?? [], counts.get(id)),
+        };
+        return viewerTitle(item, item.participants, p.id);
+      });
+      return json({ items, next_cursor: String(items.at(-1)?.cursor ?? after), has_more: results.length > limit }, 200, { 'X-Threads-List-Source': 'blob' });
+    } catch (error) {
+      if (error instanceof Error && /no such table:\s*(thread_cache_state|thread_cache_blobs)/i.test(error.message)) return legacyList();
+      throw error;
+    }
   }
   match = /^\/threads\/([^/]+)\/members$/.exec(path);
   if (match && method === 'POST') {
@@ -375,13 +441,49 @@ async function api(request: Request, env: Env, url: URL, ctx?: ExecutionContext)
   }
   match = /^\/threads\/([^/]+)\/activity$/.exec(path);
   if (match && method === 'GET') {
-    await threadAccess(env, match[1], p);
-    const { results } = await env.DB.prepare(`WITH recent AS (SELECT * FROM messages WHERE thread_id = ? ORDER BY seq DESC LIMIT 20)
-      SELECT m.id AS message_id, m.seq, m.sender_id, m.type, m.created_at,
-      COALESCE((SELECT json_group_array(json_object('recipient_id', d.recipient_id, 'acked_at', d.acked_at))
-        FROM deliveries d WHERE d.message_seq = m.seq), '[]') AS recipients
-      FROM recent m ORDER BY m.seq DESC`).bind(match[1]).all<{ recipients: string }>();
-    return json({ items: results.map(row => ({ ...row, recipients: JSON.parse(row.recipients) })) });
+    const activityThreadId = match[1];
+    await threadAccess(env, activityThreadId, p);
+    const legacyActivity = async () => {
+      const { results } = await env.DB.prepare(`WITH recent AS (SELECT * FROM messages WHERE thread_id = ? ORDER BY seq DESC LIMIT 20)
+        SELECT m.id AS message_id, m.seq, m.sender_id, m.type, m.created_at,
+        COALESCE((SELECT json_group_array(json_object('recipient_id', d.recipient_id, 'acked_at', d.acked_at))
+          FROM deliveries d WHERE d.message_seq = m.seq), '[]') AS recipients
+        FROM recent m ORDER BY m.seq DESC`).bind(activityThreadId).all<{ recipients: string }>();
+      return json({ items: results.map(row => ({ ...row, recipients: JSON.parse(row.recipients) })) }, 200, { 'X-Activity-Source': 'legacy' });
+    };
+    if (threadCacheDisabled(env)) return legacyActivity();
+    // v0.463 (seq 1855) — recipients come from the materialized message_recipients map
+    // (migrations/0023): 20 message rows + 20 map rows instead of 20 messages + one deliveries
+    // row per recipient. A missing map row (out-of-band insert) is repaired from deliveries for
+    // those seqs only; an absent table falls back to the original correlated query.
+    let results: { message_id: string; seq: number; sender_id: string; type: string; created_at: string; recipients_json: string | null }[];
+    try {
+      results = (await env.DB.prepare(`WITH recent AS (SELECT id, seq, sender_id, type, created_at FROM messages WHERE thread_id = ? ORDER BY seq DESC LIMIT 20)
+        SELECT m.id AS message_id, m.seq, m.sender_id, m.type, m.created_at, r.recipients_json AS recipients_json
+        FROM recent m LEFT JOIN message_recipients r ON r.message_seq = m.seq
+        ORDER BY m.seq DESC`).bind(activityThreadId).all<{ message_id: string; seq: number; sender_id: string; type: string; created_at: string; recipients_json: string | null }>()).results;
+    } catch (error) {
+      if (error instanceof Error && /no such table:\s*message_recipients/i.test(error.message)) return legacyActivity();
+      throw error;
+    }
+    const missingSeqs = results.filter(row => row.recipients_json === null).map(row => row.seq);
+    const repaired = new Map<number, { recipient_id: string; acked_at: string | null }[]>();
+    if (missingSeqs.length) {
+      const { results: rows } = await env.DB.prepare(`SELECT message_seq, recipient_id, acked_at FROM deliveries
+        WHERE message_seq IN (${missingSeqs.map(() => '?').join(',')})`).bind(...missingSeqs)
+        .all<{ message_seq: number; recipient_id: string; acked_at: string | null }>();
+      for (const row of rows) {
+        const list = repaired.get(row.message_seq) ?? [];
+        list.push({ recipient_id: row.recipient_id, acked_at: row.acked_at ?? null });
+        repaired.set(row.message_seq, list);
+      }
+      for (const list of repaired.values()) list.sort((a, b) => (a.recipient_id < b.recipient_id ? -1 : a.recipient_id > b.recipient_id ? 1 : 0));
+    }
+    const items = results.map(row => ({
+      message_id: row.message_id, seq: row.seq, sender_id: row.sender_id, type: row.type, created_at: row.created_at,
+      recipients: row.recipients_json === null ? (repaired.get(row.seq) ?? []) : parseMessageRecipientsV0463(row.recipients_json),
+    }));
+    return json({ items }, 200, { 'X-Activity-Source': 'materialized' });
   }
   match = /^\/threads\/([^/]+)$/.exec(path);
   if (match && method === 'PATCH') {

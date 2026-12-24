@@ -1028,3 +1028,110 @@ test('v0.462 thread_page_blobs serves immutable full-history pages across isolat
   assert.equal(p4.data.items[0].content, 'edited content');
   assert.ok(Number(p4.headers.get('x-d1-rows-read')) > Number(p2.headers.get('x-d1-rows-read')), 'edited page is re-read from D1');
 });
+
+test('v0.463 activity reads the materialized message_recipients map (rows_read cut) and falls back without it', async () => {
+  const table = await db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'message_recipients'").first();
+  assert.equal(table?.name, 'message_recipients');
+  const aKey = (await call('/tokens', { method: 'POST', body: { principal_id: a.id, label: 'v463 act a' } })).data.token.token;
+  const bKey = (await call('/tokens', { method: 'POST', body: { principal_id: b.id, label: 'v463 act b' } })).data.token.token;
+  const thread = (await call('/threads', { method: 'POST', key: aKey, body: { title: 'v0.463 activity fixture', members: [b.id, c.id] } })).data.thread;
+  const post = async (hex, content) => (await call('/messages', { method: 'POST', key: aKey, idempotency: `v463-act-${hex}`, body: { thread_id: thread.id, type: 'text', content } })).data.message;
+  const m1 = await post('1', 'alpha');
+  const m2 = await post('2', 'beta');
+  // 1. The message POST batch materializes the recipient map (all unacked yet).
+  const mapRow = await db.prepare('SELECT recipients_json FROM message_recipients WHERE message_seq = ?').bind(m1.seq).first();
+  const map = JSON.parse(mapRow.recipients_json);
+  assert.deepEqual(Object.keys(map).sort(), [b.id, c.id].sort());
+  assert.equal(map[b.id], null);
+
+  // 2. An ack trigger updates acked_at in place; the route serves the same array shape/order as the legacy query.
+  const ack = await call(`/messages/${m1.id}/ack`, { method: 'POST', key: bKey, body: {} });
+  assert.equal(ack.status, 200);
+  const act = await call(`/threads/${thread.id}/activity`);
+  assert.equal(act.status, 200);
+  assert.equal(act.headers.get('x-activity-source'), 'materialized');
+  assert.deepEqual(act.data.items.map(i => i.seq), [m2.seq, m1.seq]);
+  assert.deepEqual(act.data.items[1].recipients.map(r => r.recipient_id), [b.id, c.id].sort());
+  assert.equal(act.data.items[1].recipients.find(r => r.recipient_id === b.id).acked_at, ack.data.acked_at);
+  assert.equal(act.data.items[1].recipients.find(r => r.recipient_id === c.id).acked_at, null);
+  const legacy = await db.prepare(`WITH recent AS (SELECT * FROM messages WHERE thread_id = ? ORDER BY seq DESC LIMIT 20)
+    SELECT m.id AS message_id, m.seq, m.sender_id, m.type, m.created_at,
+    COALESCE((SELECT json_group_array(json_object('recipient_id', d.recipient_id, 'acked_at', d.acked_at)) FROM deliveries d WHERE d.message_seq = m.seq), '[]') AS recipients
+    FROM recent m ORDER BY m.seq DESC`).bind(thread.id).all();
+  assert.deepEqual(act.data.items, legacy.results.map(row => ({ ...row, recipients: JSON.parse(row.recipients) })));
+  assert.ok(Number(act.headers.get('x-d1-rows-read')) <= 12, `materialized activity stays at auth+thread+20 rows (got ${act.headers.get('x-d1-rows-read')})`);
+
+  // 3. A missing map row (out-of-band insert) is repaired from deliveries at read time.
+  await db.prepare('DELETE FROM message_recipients WHERE message_seq = ?').bind(m2.seq).run();
+  const repaired = await call(`/threads/${thread.id}/activity`);
+  assert.equal(repaired.status, 200);
+  assert.deepEqual(repaired.data.items[0].recipients.map(r => r.recipient_id), [b.id, c.id].sort());
+
+  // 4. A removed delivery disappears from the map via the DELETE trigger.
+  await db.prepare('DELETE FROM deliveries WHERE message_seq = ? AND recipient_id = ?').bind(m1.seq, c.id).run();
+  const afterDelete = await call(`/threads/${thread.id}/activity`);
+  assert.deepEqual(afterDelete.data.items[1].recipients.map(r => r.recipient_id), [b.id]);
+
+  // 5. Old schema fallback: without the 0023 table the route still serves the legacy query.
+  await db.exec('DROP TABLE message_recipients');
+  try {
+    const legacyAct = await call(`/threads/${thread.id}/activity`);
+    assert.equal(legacyAct.status, 200);
+    assert.equal(legacyAct.headers.get('x-activity-source'), 'legacy');
+    assert.deepEqual(legacyAct.data.items.map(i => i.seq), [m2.seq, m1.seq]);
+  } finally {
+    await db.exec((await readFile('migrations/0023_message_recipients.sql', 'utf8')).replaceAll('\n', ' '));
+  }
+});
+
+test('v0.463 GET /threads rebuilds participants from the cv-validated members blob and sender counts', async () => {
+  const aKey = (await call('/tokens', { method: 'POST', body: { principal_id: a.id, label: 'v463 list a' } })).data.token.token;
+  const bKey = (await call('/tokens', { method: 'POST', body: { principal_id: b.id, label: 'v463 list b' } })).data.token.token;
+  const thread = (await call('/threads', { method: 'POST', key: aKey, body: { title: 'v0.463 list fixture', members: [b.id] } })).data.thread;
+  for (let i = 1; i <= 3; i++) assert.equal((await call('/messages', { method: 'POST', key: aKey, idempotency: `v463-list-${i}`, body: { thread_id: thread.id, type: 'text', content: `list seed ${i}` } })).status, 201);
+
+  // 1. First page call fills the thread_cache_blobs members row and returns the SQL-shaped participants.
+  const first = await call(`/threads?after=0&limit=100`);
+  assert.equal(first.status, 200);
+  assert.equal(first.headers.get('x-threads-list-source'), 'blob');
+  const item1 = first.data.items.find(t => t.id === thread.id);
+  assert.deepEqual(item1.participants.map(p => p.id), [a.id, b.id].sort());
+  assert.equal(item1.participants.find(p => p.id === a.id).sent_count, 3);
+  assert.equal(item1.participants.find(p => p.id === b.id).sent_count, 0);
+  assert.deepEqual(Object.keys(item1.participants[0]), ['id', 'name', 'kind', 'avatar', 'sent_count']);
+  assert.equal(item1.last_message.content, 'list seed 3');
+  const blob = await db.prepare('SELECT members_cv, length(members_json) AS len FROM thread_cache_blobs WHERE thread_id = ?').bind(thread.id).first();
+  assert.ok(blob?.members_cv && blob.len > 0, 'members blob is stored by the list route');
+
+  // 2. Warm call (blob hit): no member JOIN — only cv + page + blob rows + sender counts.
+  const warm = await call(`/threads?after=0&limit=100`);
+  assert.equal(warm.status, 200);
+  assert.equal(warm.headers.get('x-threads-list-source'), 'blob');
+  assert.deepEqual(warm.data.items.find(t => t.id === thread.id), item1);
+  assert.ok(Number(warm.headers.get('x-d1-rows-read')) < Number(first.headers.get('x-d1-rows-read')), 'warm blob hit reads fewer rows than the filling call');
+
+  // 3. sent_count is live (not cached with the members blob): a new message is reflected immediately.
+  assert.equal((await call('/messages', { method: 'POST', key: bKey, idempotency: 'v463-list-4', body: { thread_id: thread.id, type: 'text', content: 'list seed 4' } })).status, 201);
+  const afterPost = await call(`/threads?after=0&limit=100`);
+  const item2 = afterPost.data.items.find(t => t.id === thread.id);
+  assert.equal(item2.participants.find(p => p.id === b.id).sent_count, 1);
+  assert.equal(item2.last_message.content, 'list seed 4');
+
+  // 4. cv change (member add) invalidates the members blob immediately — no stale participant list.
+  assert.equal((await call(`/threads/${thread.id}/members`, { method: 'POST', key: aKey, body: { members: [c.id] } })).status, 200);
+  const afterAdd = await call(`/threads?after=0&limit=100`);
+  const item3 = afterAdd.data.items.find(t => t.id === thread.id);
+  assert.deepEqual(item3.participants.map(p => p.id), [a.id, b.id, c.id].sort());
+
+  // 5. Old schema fallback: without thread_cache_blobs the route serves the original single query.
+  await db.exec('DROP TABLE thread_cache_blobs');
+  try {
+    const legacy = await call(`/threads?after=0&limit=100`);
+    assert.equal(legacy.status, 200);
+    assert.equal(legacy.headers.get('x-threads-list-source'), null);
+    assert.deepEqual(legacy.data.items.find(t => t.id === thread.id).participants.map(p => p.id), [a.id, b.id, c.id].sort());
+  } finally {
+    await db.exec((await readFile('migrations/0021_thread_state_blobs.sql', 'utf8')).replaceAll('\n', ' '));
+    await db.exec((await readFile('migrations/0022_thread_page_blobs.sql', 'utf8')).replaceAll('\n', ' '));
+  }
+});

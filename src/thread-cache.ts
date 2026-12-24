@@ -345,3 +345,62 @@ export function ifNoneMatchThreadV0459(request: Request, etag: string): boolean 
   if (!raw) return false;
   return raw.split(',').map(part => part.trim()).some(part => part === '*' || part === etag);
 }
+
+/* ---------------------------------------------------------------------
+ * v0.463 (seq 1855) — GET /api/v1/threads/:id/activity + GET /api/v1/threads read reduction
+ * ---------------------------------------------------------------------
+ * activity: `message_recipients` (migrations/0023) stores one {recipient_id: acked_at} JSON map
+ * per message, written in the message POST batch and kept in step by ack triggers. Reading the
+ * map turns the deliveries scan (≈220 rows for 20 messages in a 12-member room) into 1 row per
+ * message; the map is expanded back to the exact recipient array order (recipient_id ascending,
+ * the order the deliveries_message index produced).
+ * threads list: participants are rebuilt from the cv-validated members blob written by
+ * GET /threads/:id / this route (`thread_cache_blobs.members_json`) plus one thread_sender_counts
+ * query, instead of re-joining thread_members×principals for every member on every call. */
+
+export interface ThreadMembersBlobV0463 { cv: string; json: string; savedAt: number }
+
+/** Expand the materialized recipient map to the activity response array (sorted by recipient_id). */
+export function parseMessageRecipientsV0463(json: string): { recipient_id: string; acked_at: string | null }[] {
+  try {
+    const map = JSON.parse(json || '{}') as Record<string, string | null>;
+    return Object.keys(map).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))
+      .map(recipient_id => ({ recipient_id, acked_at: map[recipient_id] ?? null }));
+  } catch { return []; }
+}
+
+/** Read the members blobs for a page of threads in one indexed query (IN list). */
+export async function readThreadMembersBlobsV0463(env: { DB: D1Database }, threadIds: string[]): Promise<Map<string, ThreadMembersBlobV0463>> {
+  const out = new Map<string, ThreadMembersBlobV0463>();
+  if (!threadIds.length) return out;
+  const { results } = await env.DB.prepare(
+    `SELECT thread_id, members_cv, members_json, members_saved_at FROM thread_cache_blobs WHERE thread_id IN (${threadIds.map(() => '?').join(',')})`
+  ).bind(...threadIds).all<Record<string, unknown>>();
+  for (const row of results) {
+    if (typeof row.members_json !== 'string') continue;
+    out.set(String(row.thread_id), { cv: String(row.members_cv ?? ''), json: row.members_json, savedAt: Number(row.members_saved_at) || 0 });
+  }
+  return out;
+}
+
+/** Read thread_sender_counts for a page of threads in one query: Map<threadId, Map<senderId, sent_count>>. */
+export async function readThreadSenderCountsV0463(env: { DB: D1Database }, threadIds: string[]): Promise<Map<string, Map<string, number>>> {
+  const out = new Map<string, Map<string, number>>();
+  if (!threadIds.length) return out;
+  const { results } = await env.DB.prepare(
+    `SELECT thread_id, sender_id, sent_count FROM thread_sender_counts WHERE thread_id IN (${threadIds.map(() => '?').join(',')})`
+  ).bind(...threadIds).all<{ thread_id: string; sender_id: string; sent_count: number }>();
+  for (const row of results) {
+    let counts = out.get(row.thread_id);
+    if (!counts) { counts = new Map(); out.set(row.thread_id, counts); }
+    counts.set(row.sender_id, Number(row.sent_count) || 0);
+  }
+  return out;
+}
+
+/** The list route's participant shape (same keys/order the SQL json_object produced). */
+export function listParticipantsV0463(members: Principal[], counts: Map<string, number> | undefined) {
+  return members
+    .map(member => ({ id: member.id, name: member.name, kind: member.kind, avatar: member.avatar ?? null, sent_count: counts?.get(member.id) ?? 0 }))
+    .sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+}

@@ -49,13 +49,23 @@ export class D1MessageStore implements MessageStore {
       SELECT r.recipient_id, m.seq FROM recipients r CROSS JOIN messages m WHERE m.id = ?`).bind(...m.recipients, m.id));
     statements.push(this.db.prepare('UPDATE threads SET message_count = message_count + 1, last_message_seq = (SELECT seq FROM messages WHERE id = ?) WHERE id = ?')
       .bind(m.id, m.thread_id));
+    // v0.463 (seq 1855) — materialize the recipient/ack map for GET /threads/:id/activity in the
+    // same batch (migrations/0023). One row per message; ack changes are applied by triggers.
+    const recipientsStatement = this.db.prepare(`INSERT OR REPLACE INTO message_recipients(message_seq, recipients_json)
+      SELECT seq, ? FROM messages WHERE id = ?`).bind(JSON.stringify(Object.fromEntries(m.recipients.map(recipient => [recipient, null]))), m.id);
+    statements.push(recipientsStatement);
     try { await this.db.batch(statements); }
     catch (error) {
-      // A concurrent retry may have won. D1 rolls the entire batch back on failure.
-      const raced = await this.db.prepare('SELECT * FROM messages WHERE sender_id = ? AND idempotency_key = ?')
-        .bind(m.sender_id, m.idempotency_key).first<Row>();
-      if (raced) return this.replay(raced, m);
-      throw error;
+      if (error instanceof Error && /no such table:\s*message_recipients/i.test(error.message)) {
+        // migration 0023 not applied yet: run the original batch without the materialized map.
+        await this.db.batch(statements.filter(statement => statement !== recipientsStatement));
+      } else {
+        // A concurrent retry may have won. D1 rolls the entire batch back on failure.
+        const raced = await this.db.prepare('SELECT * FROM messages WHERE sender_id = ? AND idempotency_key = ?')
+          .bind(m.sender_id, m.idempotency_key).first<Row>();
+        if (raced) return this.replay(raced, m);
+        throw error;
+      }
     }
     return { message: (await this.get(m.id))!, replayed: false };
   }
