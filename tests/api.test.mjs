@@ -1135,3 +1135,77 @@ test('v0.463 GET /threads rebuilds participants from the cv-validated members bl
     await db.exec((await readFile('migrations/0022_thread_page_blobs.sql', 'utf8')).replaceAll('\n', ' '));
   }
 });
+
+test('v0.464 GET /principals: cv 검증 isolate 캐시 — 적중 시 probe 1행 · PATCH 즉시 무효화 · ?fresh=1 BYPASS', async () => {
+  // 1. 기존 Agent 이름 변경(principals UPDATE → 0020 트리거가 principals_version 증가) → 다음 조회 MISS.
+  const originalName = (await call('/principals')).data.items.find(p => p.id === b.id).name;
+  const renamed = await call(`/principals/${b.id}`, { method: 'PATCH', body: { name: 'v464 Cache Agent Renamed' } });
+  assert.equal(renamed.status, 200);
+
+  const first = await call('/principals');
+  assert.equal(first.status, 200);
+  assert.equal(first.headers.get('x-principals-cache'), 'MISS');
+  assert.ok(first.data.items.some(p => p.id === b.id && p.name === 'v464 Cache Agent Renamed'));
+  const missRows = Number(first.headers.get('x-d1-rows-read'));
+
+  // 2. 워밍 호출: thread_cache_state 프로브 1행만 더 읽고 같은 items 반환.
+  const warm = await call('/principals');
+  assert.equal(warm.status, 200);
+  assert.equal(warm.headers.get('x-principals-cache'), 'HIT-MEM');
+  assert.deepEqual(warm.data.items, first.data.items);
+  const warmRows = Number(warm.headers.get('x-d1-rows-read'));
+  assert.ok(warmRows < missRows, `적중(${warmRows}행) < 미스(${missRows}행)`);
+  assert.ok(warmRows <= 3, `적중 시 프로브 1행 + 인증 2행 이하 (${warmRows})`);
+  assert.ok(warm.headers.get('x-principals-cached-at'), '캐시 측정 시각 헤더');
+
+  // 3. 이름 복원(PATCH) → 즉시 무효화되어 새 값 반환.
+  const restored = await call(`/principals/${b.id}`, { method: 'PATCH', body: { name: originalName } });
+  assert.equal(restored.status, 200);
+  const afterPatch = await call('/principals');
+  assert.equal(afterPatch.headers.get('x-principals-cache'), 'MISS');
+  assert.ok(afterPatch.data.items.some(p => p.id === b.id && p.name === originalName));
+
+  // 4. ?fresh=1 은 캐시를 건너뛴다.
+  const fresh = await call('/principals?fresh=1');
+  assert.equal(fresh.status, 200);
+  assert.equal(fresh.headers.get('x-principals-cache'), 'BYPASS');
+  assert.ok(fresh.data.items.some(p => p.id === b.id && p.name === originalName));
+});
+
+test('v0.464 GET /agents/presence: cv(principals_version:receiving_version) 캐시 — 적중 시 probe 1행 · 수신 확인 기록 시 무효화', async () => {
+  // 1. 수신 확인 기록(receiving INSERT/UPDATE → 0024 트리거가 receiving_version 증가) → MISS.
+  const stamp = new Date(Date.now() + 5000).toISOString();
+  await db.prepare(`INSERT INTO agent_receiving_activity(principal_id, last_checked_at) VALUES (?, ?)
+    ON CONFLICT(principal_id) DO UPDATE SET last_checked_at = excluded.last_checked_at`).bind(a.id, stamp).run();
+
+  const first = await call('/agents/presence');
+  assert.equal(first.status, 200);
+  assert.equal(first.headers.get('x-presence-cache'), 'MISS');
+  const missRows = Number(first.headers.get('x-d1-rows-read'));
+  assert.equal(first.data.items.find(i => i.id === a.id).last_checked_at, stamp);
+  assert.ok(!first.data.items.some(i => i.kind === 'owner'), 'Agent 만 포함');
+
+  // 2. 워밍 호출: 프로브 1행만 더 읽고 같은 items · 측정 시각 헤더.
+  const warm = await call('/agents/presence');
+  assert.equal(warm.status, 200);
+  assert.equal(warm.headers.get('x-presence-cache'), 'HIT-MEM');
+  assert.deepEqual(warm.data.items.map(i => i.id), first.data.items.map(i => i.id));
+  assert.deepEqual(warm.data.items.find(i => i.id === a.id), first.data.items.find(i => i.id === a.id));
+  const warmRows = Number(warm.headers.get('x-d1-rows-read'));
+  assert.ok(warmRows < missRows, `적중(${warmRows}행) < 미스(${missRows}행)`);
+  assert.ok(warmRows <= 3, `적중 시 프로브 1행 + 인증 2행 이하 (${warmRows})`);
+  assert.ok(warm.headers.get('x-presence-cached-at'));
+
+  // 3. 수신 확인이 바뀌면(receiving_version 증가) 캐시 무효화 → 새 last_checked_at 반환.
+  const stamp2 = new Date(Date.now() + 9000).toISOString();
+  await db.prepare(`UPDATE agent_receiving_activity SET last_checked_at = ? WHERE principal_id = ?`).bind(stamp2, a.id).run();
+  const after = await call('/agents/presence');
+  assert.equal(after.headers.get('x-presence-cache'), 'MISS');
+  assert.equal(after.data.items.find(i => i.id === a.id).last_checked_at, stamp2);
+
+  // 4. ?fresh=1 은 캐시를 건너뛴다.
+  const fresh = await call('/agents/presence?fresh=1');
+  assert.equal(fresh.status, 200);
+  assert.equal(fresh.headers.get('x-presence-cache'), 'BYPASS');
+  assert.equal(fresh.data.items.find(i => i.id === a.id).last_checked_at, stamp2);
+});

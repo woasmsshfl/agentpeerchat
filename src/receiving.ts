@@ -1,5 +1,6 @@
 import type { Env } from './types';
 import { webhookAvailability, type WakeWebhookStatus } from './wake-webhook';
+import { lookupDirectoryCacheV0464, storeDirectoryCacheV0464, type DirectoryCacheLookup } from './directory-cache';
 
 // Observability must never prevent an Agent from receiving durable messages.
 // Coalesce writes across isolates; timestamps can lag a successful check by 30s.
@@ -54,10 +55,25 @@ export async function receivingStatus(env: Env) {
 }
 
 // A small presence view for IM chrome; no delivery counts, bodies or credentials.
-export async function agentPresence(env: Env) {
-  const {results}=await env.DB.prepare(`SELECT p.id, p.active, a.last_checked_at
-    FROM principals p LEFT JOIN agent_receiving_activity a ON a.principal_id=p.id
-    WHERE p.kind='agent' ORDER BY p.created_at, p.id LIMIT 200`).all<{id:string;active:number;last_checked_at:string|null}>();
+// v0.464 (seq 1877) — D1 rows (id, active, last_checked_at) are kept in isolate memory and validated
+// by thread_cache_state(principals_version:receiving_version) via one probe row. Notification state
+// is still observed live on every request; cache state/timestamp are passed back for headers.
+export interface PresenceCacheMeta { state: 'HIT-MEM' | 'MISS' | 'OFF' | 'BYPASS'; cached_at: string | null }
+export async function agentPresence(env: Env, options: { url?: URL; cache?: PresenceCacheMeta } = {}) {
+  type PresenceRow = { id: string; active: number; last_checked_at: string | null };
+  let lookup: DirectoryCacheLookup<PresenceRow[]> | null = null;
+  if (options.url) lookup = await lookupDirectoryCacheV0464<PresenceRow[]>(env, 'presence', options.url);
+  let results: PresenceRow[] | undefined = lookup?.hit ? lookup.rows : undefined;
+  if (!results) {
+    results = (await env.DB.prepare(`SELECT p.id, p.active, a.last_checked_at
+      FROM principals p LEFT JOIN agent_receiving_activity a ON a.principal_id=p.id
+      WHERE p.kind='agent' ORDER BY p.created_at, p.id LIMIT 200`).all<PresenceRow>()).results;
+    if (options.url) storeDirectoryCacheV0464('presence', lookup?.cv ?? null, results);
+  }
+  if (options.cache && lookup) {
+    options.cache.state = lookup.state;
+    options.cache.cached_at = lookup.hit ? lookup.cachedAt : (lookup.state === 'MISS' ? new Date().toISOString() : null);
+  }
   const items=results.map(p=>({...p,notification:emptyStatus(!p.active?'disabled':env.NOTIFICATIONS?'unknown':'unsupported')}));
   await observeNotifications(env,items);
   return {items,observed_at:new Date().toISOString()};

@@ -1,0 +1,76 @@
+// v0.464 (seq 1877) — D1 read reduction for the two directory reads every viewer polls.
+//
+//   GET /api/v1/principals        → SELECT * FROM principals ORDER BY created_at, id LIMIT 200   (~20 rows)
+//   GET /api/v1/agents/presence   → principals LEFT JOIN agent_receiving_activity (agents only)    (~25 rows)
+//
+// Both return the same rows to every viewer and are polled while a workspace is open. The rows
+// are kept in isolate memory and validated by a one-row change marker from thread_cache_state:
+//   principals_version (blocks on principals INSERT/UPDATE/DELETE — 0020 triggers + 0024 INSERT trigger)
+//   receiving_version  (bumps on agent_receiving_activity writes — 0024 triggers)
+// A warm request costs one probe row (`SELECT ... FROM thread_cache_state WHERE id = 1`) instead
+// of re-reading every row. The marker is read BEFORE the rows are queried, so a concurrent change
+// only causes one extra miss, never a stale entry under the newer marker. When 0020/0024 are not
+// applied the probe fails and the routes use their original query. `?fresh=1` skips the cache.
+
+import type { Env } from './types';
+
+export const V0464_DIRECTORY_CACHE_VERSION = 'v0.464';
+export const V0464_DIRECTORY_TTL_MS = 10 * 60 * 1000; // storage/safety backstop; cv invalidates first
+
+type DirectoryKind = 'principals' | 'presence';
+
+interface DirectoryEntry {
+  cv: string;
+  at: number;
+  rows: unknown;
+}
+
+const isolateCache = new Map<DirectoryKind, DirectoryEntry>();
+
+export function clearDirectoryCacheV0464(): void {
+  isolateCache.clear();
+}
+
+function isFreshDirectoryRequest(url: URL): boolean {
+  const v = String(url.searchParams.get('fresh') ?? '').trim().toLowerCase();
+  return v === '1' || v === 'true' || v === 'yes';
+}
+
+async function probeDirectoryCvV0464(env: Env, kind: DirectoryKind): Promise<string | null> {
+  try {
+    const sql = kind === 'presence'
+      ? `SELECT principals_version || ':' || receiving_version AS cv FROM thread_cache_state WHERE id = 1`
+      : `SELECT principals_version AS cv FROM thread_cache_state WHERE id = 1`;
+    const row = await env.DB.prepare(sql).first<{ cv: string | number | null }>();
+    if (!row || row.cv === null || row.cv === undefined) return null;
+    return String(row.cv);
+  } catch {
+    return null; // 0020/0024 미적용 → 캐시 없이 기존 조회
+  }
+}
+
+export interface DirectoryCacheLookup<T> {
+  hit: boolean;
+  rows?: T;
+  cv: string | null;
+  cachedAt: string | null;
+  state: 'HIT-MEM' | 'MISS' | 'OFF' | 'BYPASS';
+}
+
+/** 캐시 조회(프로브 1행). 적중 시 rows/cachedAt 을, 미스 시 저장에 쓸 cv 를 돌려준다. */
+export async function lookupDirectoryCacheV0464<T>(env: Env, kind: DirectoryKind, url: URL): Promise<DirectoryCacheLookup<T>> {
+  if (isFreshDirectoryRequest(url)) return { hit: false, cv: null, cachedAt: null, state: 'BYPASS' };
+  const cv = await probeDirectoryCvV0464(env, kind);
+  if (cv === null) return { hit: false, cv: null, cachedAt: null, state: 'OFF' };
+  const entry = isolateCache.get(kind);
+  if (entry && entry.cv === cv && Date.now() - entry.at < V0464_DIRECTORY_TTL_MS) {
+    return { hit: true, rows: entry.rows as T, cv, cachedAt: new Date(entry.at).toISOString(), state: 'HIT-MEM' };
+  }
+  return { hit: false, cv, cachedAt: null, state: 'MISS' };
+}
+
+/** 조회 직후(프로브 cv 와 함께) 저장. cv 가 없으면(마커 없음/fresh 요청) 저장하지 않는다. */
+export function storeDirectoryCacheV0464<T>(kind: DirectoryKind, cv: string | null, rows: T, at = Date.now()): void {
+  if (cv === null) return;
+  isolateCache.set(kind, { cv, at, rows });
+}

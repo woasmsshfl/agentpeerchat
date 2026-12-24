@@ -1,6 +1,7 @@
 import {pushRoutes,notifyPush} from './push';
 import { realtimeTicket, realtimeConnect, notifyAgents, receiverConnected, browserConnect, notifyBrowsers } from './realtime';
-import { receivingStatus, agentPresence, recordInboxCheck } from './receiving';
+import { receivingStatus, agentPresence, recordInboxCheck, type PresenceCacheMeta } from './receiving';
+import { lookupDirectoryCacheV0464, storeDirectoryCacheV0464 } from './directory-cache';
 import { agentMailbox } from './mailbox';
 import { avatarValue } from './avatar';
 import { pairingPublic, pairingOwner } from './pairing';
@@ -143,7 +144,12 @@ async function api(request: Request, env: Env, url: URL, ctx?: ExecutionContext)
   }
   if (path === '/agents/presence' && method === 'GET') {
     if (p.kind === 'agent') fail(403, 'human_required', 'Use a signed-in workspace viewer.');
-    return json(await agentPresence(env));
+    // v0.464 — cv(principals_version:receiving_version) 검증 isolate 캐시 + 프로브 1행 (25행 → 1행).
+    const presenceCache: PresenceCacheMeta = { state: 'OFF', cached_at: null };
+    const presence = await agentPresence(env, { url, cache: presenceCache });
+    const presenceHeaders: Record<string, string> = { 'X-Presence-Cache': presenceCache.state };
+    if (presenceCache.cached_at) presenceHeaders['X-Presence-Cached-At'] = presenceCache.cached_at;
+    return json(presence, 200, presenceHeaders);
   }
   if (path === '/agents/receiving' && method === 'GET') {
     owner(p);
@@ -187,7 +193,18 @@ async function api(request: Request, env: Env, url: URL, ctx?: ExecutionContext)
 
   if (path === '/principals' && method === 'GET') {
     // Names and IDs are discoverable within the instance; message bodies remain scoped for agents.
-    return json({ items: (await env.DB.prepare('SELECT * FROM principals ORDER BY created_at, id LIMIT 200').all()).results });
+    // v0.464 — cv(principals_version) 검증 isolate 캐시 + 프로브 1행(적중 시 20행 → 1행).
+    const lookup = await lookupDirectoryCacheV0464<Principal[]>(env, 'principals', url);
+    if (lookup.hit && lookup.rows) {
+      const headers: Record<string, string> = { 'X-Principals-Cache': lookup.state };
+      if (lookup.cachedAt) headers['X-Principals-Cached-At'] = lookup.cachedAt;
+      return json({ items: lookup.rows }, 200, headers);
+    }
+    const items = (await env.DB.prepare('SELECT * FROM principals ORDER BY created_at, id LIMIT 200').all()).results;
+    storeDirectoryCacheV0464('principals', lookup.cv, items);
+    const headers: Record<string, string> = { 'X-Principals-Cache': lookup.state };
+    if (lookup.state === 'MISS') headers['X-Principals-Cached-At'] = new Date().toISOString();
+    return json({ items }, 200, headers);
   }
   if (path === '/agents' && method === 'POST') {
     owner(p);
