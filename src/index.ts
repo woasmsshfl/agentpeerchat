@@ -8,7 +8,7 @@ import { avatarValue } from './avatar';
 import { pairingPublic, pairingOwner } from './pairing';
 import { ownerLoginRedeem, ownerLoginAgent } from './owner-login';
 import type { Env, Message, Page, Principal } from './types';
-import { deriveThreadPageFromTailV0460, ifNoneMatchThreadV0459, isFreshThreadRequest, listParticipantsV0463, parseMessageRecipientsV0463, parseThreadMembersBlobV0462, parseThreadTailBlobV0462, probeThreadV0459, readThreadBlobsV0462, readThreadMembersBlobsV0463, readThreadMembersCacheV0459, readThreadPageBlobV0462, readThreadPageCacheV0459, readThreadSenderCountsV0463, readThreadTailCacheV0460, threadCacheDisabled, threadEtagV0459, writeThreadMembersBlobV0462, writeThreadMembersCacheV0459, writeThreadPageBlobV0462, writeThreadPageCacheV0459, writeThreadTailBlobV0462, writeThreadTailCacheV0460, THREAD_MEMBERS_TTL_MS, THREAD_TAIL_LIMIT_V0460, THREAD_TAIL_WINDOW_V0460, type ThreadBlobRowV0462, type ThreadProbe } from './thread-cache';
+import { deltaTailExpectedRowsV0469, deriveThreadPageFromTailV0460, ifNoneMatchThreadV0459, isFreshThreadRequest, listParticipantsV0463, mergeThreadTailDeltaV0469, parseMessageRecipientsV0463, parseThreadMembersBlobV0462, parseThreadTailBlobCandidateV0469, parseThreadTailBlobV0462, probeThreadV0459, readThreadBlobsV0462, readThreadMembersBlobsV0463, readThreadMembersCacheV0459, readThreadPageBlobV0462, readThreadPageCacheV0459, readThreadSenderCountsV0463, readThreadTailCacheCandidateV0469, readThreadTailCacheV0460, threadCacheDisabled, threadEtagV0459, writeThreadMembersBlobV0462, writeThreadMembersCacheV0459, writeThreadPageBlobV0462, writeThreadPageCacheV0459, writeThreadTailBlobV0462, writeThreadTailCacheV0460, THREAD_MEMBERS_TTL_MS, THREAD_TAIL_LIMIT_V0460, THREAD_TAIL_WINDOW_V0460, type ThreadBlobRowV0462, type ThreadProbe } from './thread-cache';
 import { D1MessageStore, IdempotencyConflict } from './store';
 import { ApiError, authenticate, browserSessionToken, body, checkOrigin, equalsSecret, fail, hash, human, id, ids, mintToken, owner, pagination, secret, sessionCookie, str } from './security';
 import pkg from '../package.json';
@@ -562,21 +562,48 @@ async function api(request: Request, env: Env, url: URL, ctx?: ExecutionContext)
     const membersList: Principal[] = members;
     if (p.kind === 'agent' && !membersList.some(member => member.id === p.id)) fail(404, 'not_found', 'Thread not found.');
     const { after, limit } = pagination(url);
-    let page: Page<Message> | null = null, pageHit = false, pageTail = false;
+    let page: Page<Message> | null = null, pageHit = false, pageTail = false, pageDelta = false;
     if (!bypass) { page = await readThreadPageCacheV0459(url.origin, threadId, after, limit, probe.marker, nowMs); if (page) pageHit = true; }
     // v0.459b — after-cursor churn: tail cursors (new-message polls change after every message) share one
     // marker-validated tail window cache, so only the first request after a message reads the tail from D1.
     // v0.462 — the same window is kept in D1 (thread_cache_blobs) so other isolates share it too.
+    // v0.469 — delta-tail: when a new message moves the marker, append only rows with seq > the cached
+    // tail's last seq and rebuild the 50-seq window in memory; any unsafe condition falls back to the
+    // full tail read below (response contract unchanged). Early pagination pages and ?fresh=1 are untouched.
     const tailAfter = Math.max(0, Number(probe.row.last_message_seq ?? 0) - THREAD_TAIL_WINDOW_V0460);
     if (!page && !bypass && after >= tailAfter && limit <= THREAD_TAIL_WINDOW_V0460) {
       let tail = await readThreadTailCacheV0460(url.origin, threadId, probe.marker, nowMs);
       let tailWasCached = Boolean(tail);
+      let tailFromDelta = false;
       if (!tail) {
-        const blobTail = parseThreadTailBlobV0462(await loadBlobs(), probe.marker, nowMs);
-        if (blobTail) {
-          tail = blobTail;
-          tailWasCached = true;
+        const newLastSeq = Number(probe.row.last_message_seq ?? 0);
+        const newCount = Number(probe.row.message_count ?? 0);
+        const tryDelta = async (candidate: { marker: string; page: Page<Message> } | null) => {
+          const plan = deltaTailExpectedRowsV0469(candidate, probe.cv, newLastSeq, newCount);
+          if (!plan || !candidate) return null;
+          const deltaPage = await store.listThread(threadId, plan.prevLastSeq, plan.expected);
+          if (deltaPage.has_more || deltaPage.items.length !== plan.expected) return null;
+          if (Number(deltaPage.items.at(-1)?.seq) !== newLastSeq) return null;
+          const merged = mergeThreadTailDeltaV0469(candidate.page, deltaPage.items, newLastSeq);
+          return merged ? { merged } : null;
+        };
+        // Same-isolate cached tail first (no blob row read), then the shared D1 blob (exact or stale marker).
+        let delta = await tryDelta(await readThreadTailCacheCandidateV0469(url.origin, threadId, nowMs));
+        if (!delta) {
+          const blobTail = parseThreadTailBlobV0462(await loadBlobs(), probe.marker, nowMs);
+          if (blobTail) {
+            tail = blobTail;
+            tailWasCached = true;
+            await writeThreadTailCacheV0460(url.origin, threadId, probe.marker, tail, nowMs);
+          } else {
+            delta = await tryDelta(parseThreadTailBlobCandidateV0469(await loadBlobs(), probe.cv, nowMs));
+          }
+        }
+        if (delta) {
+          tail = delta.merged;
+          tailFromDelta = true;
           await writeThreadTailCacheV0460(url.origin, threadId, probe.marker, tail, nowMs);
+          await writeThreadTailBlobV0462(env, threadId, probe.marker, tail, nowMs);
         }
       }
       if (!tail) {
@@ -591,6 +618,7 @@ async function api(request: Request, env: Env, url: URL, ctx?: ExecutionContext)
         page = derived;
         pageTail = true;
         if (tailWasCached) pageHit = true;
+        if (tailFromDelta) pageDelta = true;
         await writeThreadPageCacheV0459(url.origin, threadId, after, limit, probe.marker, derived, nowMs);
       }
     }
@@ -615,7 +643,8 @@ async function api(request: Request, env: Env, url: URL, ctx?: ExecutionContext)
     const body = JSON.stringify({ thread: { ...viewerTitle(probe.row, membersList, p.id), members: membersList }, ...pageResult });
     const etag = threadEtagV0459(body);
     const cacheState = bypass ? 'BYPASS' : membersHit && pageHit ? 'HIT' : membersHit || pageHit ? 'PARTIAL' : 'MISS';
-    const headers = { ETag: etag, 'X-Cache': cacheState, 'X-Thread-Cache': `m=${membersHit ? 'hit' : 'miss'},p=${pageHit ? 'hit' : 'miss'}`, ...(pageTail ? { 'X-Thread-Cache-Tail': '1' } : {}) };
+    const pageState = pageDelta ? 'delta' : pageHit ? 'hit' : 'miss';
+    const headers = { ETag: etag, 'X-Cache': cacheState, 'X-Thread-Cache': `m=${membersHit ? 'hit' : 'miss'},p=${pageState}`, ...(pageTail ? { 'X-Thread-Cache-Tail': '1' } : {}), ...(pageDelta ? { 'X-Thread-Cache-Delta': '1' } : {}) };
     if (ifNoneMatchThreadV0459(request, etag)) return new Response(null, { status: 304, headers: { ...headers, 'Cache-Control': 'no-store' } });
     return new Response(body, { status: 200, headers: { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', ...headers } });
   }

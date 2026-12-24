@@ -1,6 +1,8 @@
 // v0.459 — GET /api/v1/threads/:id D1 read reduction (seq 1792 / 1799).
 // v0.459b — tail-window derivation for after-cursor churn (seq 1805).
 // v0.462 — D1-backed shared blobs for isolate/colo overlap (seq 1823).
+// v0.469 — delta-tail: on a new-message marker change, append only rows with seq > the cached
+//          tail's last seq instead of re-reading the whole 50-message tail (seq 1918).
 //
 // Polling callers (the relay cron every minute, reply/watchdog windows) re-request the same
 // thread pages hundreds of times per hour. Previously every call ran 3–5 D1 queries: the
@@ -396,6 +398,117 @@ export async function readThreadSenderCountsV0463(env: { DB: D1Database }, threa
     counts.set(row.sender_id, Number(row.sent_count) || 0);
   }
   return out;
+}
+
+/* ---------------------------------------------------------------------
+ * v0.469 (seq 1918) — delta-tail for GET /api/v1/threads/:id
+ * ---------------------------------------------------------------------
+ * When a new message moves the page marker, the exact-marker tail cache misses and the route
+ * re-read the whole 50-message tail window (≈51 rows) from D1. When the cached tail is still
+ * safe to extend — same cv (message edits/deletes bump messages_version; member/principal changes
+ * bump their versions), counters consistent (message_count delta = number of new rows, last seq =
+ * threads.last_message_seq), complete/ascending tail ending at the old last_message_seq, within
+ * TTL, few enough new rows — the route reads only the new rows (seq > old last_message_seq) and
+ * rebuilds the exact same 50-seq tail window in memory. Any unsafe condition returns null and the
+ * caller falls back to the full-tail D1 read (response contract unchanged). Requests outside the
+ * tail cursor window (early pagination pages, limit > 50) and ?fresh=1 never enter this path. */
+export const V0469_TAIL_DELTA = 'v0.469';
+
+export interface ThreadTailMarkerPartsV0469 { cv: string; lastSeq: number; count: number }
+
+/** Parse the page marker `${cv}|${last_message_seq}:${message_count}`. */
+export function parseThreadTailMarkerV0469(marker: string | null | undefined): ThreadTailMarkerPartsV0469 | null {
+  if (!marker) return null;
+  const bar = marker.lastIndexOf('|');
+  if (bar <= 0) return null;
+  const cv = marker.slice(0, bar);
+  const counts = marker.slice(bar + 1).split(':');
+  if (counts.length !== 2 || !/^\d+$/.test(counts[0]) || !/^\d+$/.test(counts[1])) return null;
+  const lastSeq = Number(counts[0]), count = Number(counts[1]);
+  if (!Number.isSafeInteger(lastSeq) || !Number.isSafeInteger(count)) return null;
+  return { cv, lastSeq, count };
+}
+
+/** Read the cached tail window for this thread regardless of marker (storage TTL still applies). */
+export async function readThreadTailCacheCandidateV0469(
+  origin: string, threadId: string, now: number
+): Promise<{ marker: string; page: Page<Message> } | null> {
+  const key = threadCacheKey(origin, 'tail', threadId, '?n=' + THREAD_TAIL_WINDOW_V0460);
+  const text = await readThreadCacheEntry(key, THREAD_TAIL_TTL_MS, now);
+  if (!text) return null;
+  try {
+    const parsed = JSON.parse(text) as { marker?: string; page?: Page<Message> };
+    if (typeof parsed?.marker !== 'string' || !parsed.page || !Array.isArray(parsed.page.items)) return null;
+    if (typeof parsed.page.has_more !== 'boolean') return null;
+    return { marker: parsed.marker, page: parsed.page };
+  } catch { return null; }
+}
+
+/** D1 shared blob candidate: complete tail whose cv still matches the live probe and is within TTL. */
+export function parseThreadTailBlobCandidateV0469(
+  blob: ThreadBlobRowV0462 | null, cv: string, now: number
+): { marker: string; page: Page<Message> } | null {
+  if (!blob || !blob.tailJson || !blob.tailMarker) return null;
+  if (!(blob.tailSavedAt > 0) || now - blob.tailSavedAt > THREAD_TAIL_TTL_MS) return null;
+  const parts = parseThreadTailMarkerV0469(blob.tailMarker);
+  if (!parts || parts.cv !== cv) return null;
+  try {
+    const parsed = JSON.parse(blob.tailJson) as Page<Message>;
+    if (!parsed || !Array.isArray(parsed.items) || typeof parsed.has_more !== 'boolean' || parsed.has_more) return null;
+    return { marker: blob.tailMarker, page: parsed };
+  } catch { return null; }
+}
+
+/**
+ * Validate a cached tail candidate for a delta to (newLastSeq, newCount); returns the old last seq
+ * and the exact number of new rows to query, or null when unsafe (caller falls back to full tail).
+ */
+export function deltaTailExpectedRowsV0469(
+  candidate: { marker: string; page: Page<Message> } | null, cv: string, newLastSeq: number, newCount: number
+): { prevLastSeq: number; expected: number } | null {
+  if (!candidate) return null;
+  const prev = parseThreadTailMarkerV0469(candidate.marker);
+  if (!prev || prev.cv !== cv) return null;
+  if (candidate.page.has_more) return null;
+  if (!(newLastSeq > prev.lastSeq) || !(newCount > prev.count)) return null;
+  const expected = newCount - prev.count;
+  if (expected < 1 || expected > THREAD_TAIL_LIMIT_V0460) return null;
+  const items = candidate.page.items;
+  if (!items.length) return null;
+  // Cursor consistency: cached tail is strictly ascending and ends exactly at the old marker's
+  // last_message_seq (a different end means the tail is not the complete window for that marker).
+  let last = 0;
+  for (const item of items) {
+    const seq = Number(item.seq);
+    if (!Number.isSafeInteger(seq) || seq <= last || seq > prev.lastSeq) return null;
+    last = seq;
+  }
+  if (last !== prev.lastSeq) return null;
+  return { prevLastSeq: prev.lastSeq, expected };
+}
+
+/**
+ * Merge the cached tail with the newly queried rows (seq > old last seq) and rebuild the exact
+ * 50-seq tail window the full-tail read would have produced. Returns null when unsafe/truncated.
+ */
+export function mergeThreadTailDeltaV0469(previous: Page<Message>, deltaItems: Message[], newLastSeq: number): Page<Message> | null {
+  if (!previous || previous.has_more || !Array.isArray(deltaItems)) return null;
+  const windowFloor = Math.max(0, newLastSeq - THREAD_TAIL_WINDOW_V0460);
+  const merged = [...previous.items, ...deltaItems].filter(item => Number(item.seq) > windowFloor);
+  if (!merged.length) return null;
+  for (let i = 1; i < merged.length; i++) if (Number(merged[i].seq) <= Number(merged[i - 1].seq)) return null;
+  const encoder = new TextEncoder();
+  const items: Message[] = [];
+  let bytes = 2;
+  for (const item of merged.slice(0, THREAD_TAIL_LIMIT_V0460)) {
+    const itemBytes = encoder.encode(JSON.stringify(item)).byteLength + (items.length ? 1 : 0);
+    if (items.length && bytes + itemBytes > THREAD_PAGE_ITEM_BYTES_V0460) return null; // byte budget → full fallback
+    items.push(item);
+    bytes += itemBytes;
+  }
+  if (merged.length > items.length) return null; // over the 60-item tail limit → full fallback (has_more)
+  if (Number(items.at(-1)?.seq) !== newLastSeq) return null; // must end at the live last_message_seq
+  return { items, next_cursor: String(newLastSeq), has_more: false };
 }
 
 /** The list route's participant shape (same keys/order the SQL json_object produced). */

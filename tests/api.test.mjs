@@ -1266,3 +1266,197 @@ test('v0.465 GET /threads/:id/activity: activity_version 검증 isolate 캐시 �
   assert.equal(fresh.headers.get('x-activity-cache'), 'BYPASS');
   assert.deepEqual(fresh.data.items, afterAck.data.items);
 });
+
+test('v0.469 threads/:id delta-tail: new seq append · 50-seq slicing · full-tail fallback on edit/delete/gap/stale/pagination', async () => {
+  // 0. Pure helpers (bundled thread-cache.ts): marker parsing, guards and 50-seq slicing.
+  const bundled = await build({ entryPoints: ['src/thread-cache.ts'], bundle: true, format: 'esm', platform: 'browser', write: false });
+  const tc = await import('data:text/javascript;base64,' + Buffer.from(bundled.outputFiles[0].text).toString('base64'));
+  const msg = (seq) => ({ seq, id: `msg_${seq}`, thread_id: 't', sender_id: 'a', type: 'text', content: `m${seq}`, created_at: '2026-01-01T00:00:00.000Z' });
+  const tail50 = { items: Array.from({ length: 50 }, (_, i) => msg(101 + i)), next_cursor: '150', has_more: false };
+  const cand = { marker: '0:0:0|150:50', page: tail50 };
+  assert.deepEqual(tc.parseThreadTailMarkerV0469('0:0:0|12:3'), { cv: '0:0:0', lastSeq: 12, count: 3 });
+  assert.equal(tc.parseThreadTailMarkerV0469('bad'), null);
+  assert.equal(tc.parseThreadTailMarkerV0469('0:0:0|12'), null);
+  assert.deepEqual(tc.deltaTailExpectedRowsV0469(cand, '0:0:0', 152, 52), { prevLastSeq: 150, expected: 2 });
+  assert.equal(tc.deltaTailExpectedRowsV0469(cand, '0:0:1', 152, 52), null, 'cv change (edit/delete) falls back');
+  assert.equal(tc.deltaTailExpectedRowsV0469(cand, '0:0:0', 150, 52), null, 'no last_seq advance falls back');
+  assert.equal(tc.deltaTailExpectedRowsV0469(cand, '0:0:0', 152, 50), null, 'no message_count advance falls back');
+  assert.equal(tc.deltaTailExpectedRowsV0469(cand, '0:0:0', 400, 200), null, 'too many new rows falls back');
+  assert.equal(tc.deltaTailExpectedRowsV0469({ marker: '0:0:0|150:50', page: { ...tail50, items: tail50.items.slice(0, 40) } }, '0:0:0', 151, 51), null, 'cursor mismatch falls back');
+  assert.equal(tc.deltaTailExpectedRowsV0469({ marker: '0:0:0|150:50', page: { ...tail50, has_more: true } }, '0:0:0', 151, 51), null, 'incomplete tail falls back');
+  const merged50 = tc.mergeThreadTailDeltaV0469(tail50, [msg(151), msg(152)], 152);
+  assert.equal(merged50.items.length, 50, '50-seq slicing');
+  assert.equal(merged50.items[0].seq, 103);
+  assert.equal(merged50.items.at(-1).seq, 152);
+  assert.equal(merged50.next_cursor, '152');
+  assert.equal(merged50.has_more, false);
+  assert.equal(tc.mergeThreadTailDeltaV0469(tail50, [msg(151)], 152), null, 'must end at live last_message_seq');
+  assert.equal(tc.mergeThreadTailDeltaV0469(tail50, [msg(152), msg(151)], 152), null, 'non-ascending merge falls back');
+
+  const isoCall = async (host, path, { method = 'GET', key = ownerKey, body, idempotency } = {}) => {
+    const response = await mf.dispatchFetch(`https://${host}/api/v1${path}`, {
+      method, headers: { ...(key ? { Authorization: `Bearer ${key}` } : {}),
+        ...(body === undefined ? {} : { 'Content-Type': 'application/json' }),
+        ...(idempotency ? { 'Idempotency-Key': idempotency } : {}) },
+      body: body === undefined ? undefined : JSON.stringify(body),
+    });
+    return { status: response.status, data: await response.json(), headers: response.headers };
+  };
+  const aKey = (await call('/tokens', { method: 'POST', body: { principal_id: a.id, label: 'v469 a' } })).data.token.token;
+  const bKey = (await call('/tokens', { method: 'POST', body: { principal_id: b.id, label: 'v469 b' } })).data.token.token;
+
+  // 1. Warm tail (full-tail read, no delta).
+  const thread = (await call('/threads', { method: 'POST', key: aKey, body: { title: 'v0.469 delta fixture', members: [b.id] } })).data.thread;
+  const post = (key, idem, content) => call('/messages', { method: 'POST', key, idempotency: idem, body: { thread_id: thread.id, type: 'text', content } });
+  let lastSeq = 0;
+  for (let i = 1; i <= 3; i++) { const r = await post(i % 2 ? aKey : bKey, `v469-seed-${i}`, `delta seed ${i}`); assert.equal(r.status, 201); lastSeq = r.data.message.seq; }
+  const tailUrl = (after, extra = '') => `/threads/${thread.id}?after=${Math.max(0, after)}&limit=50${extra}`;
+  const first = await call(tailUrl(lastSeq - 40), { key: aKey });
+  assert.equal(first.status, 200);
+  assert.equal(first.headers.get('x-thread-cache-tail'), '1');
+  assert.equal(first.headers.get('x-thread-cache-delta'), null);
+  assert.equal(first.data.items.length, 3);
+  const fullRows = Number(first.headers.get('x-d1-rows-read'));
+
+  // 2. New message → delta-tail reads only seq > old last_message_seq and rebuilds the window.
+  const added = await post(aKey, 'v469-new-1', 'delta new one');
+  assert.equal(added.status, 201);
+  const newSeq = added.data.message.seq;
+  const delta = await call(tailUrl(newSeq - 40), { key: aKey });
+  assert.equal(delta.status, 200);
+  assert.equal(delta.headers.get('x-thread-cache-delta'), '1');
+  assert.equal(delta.headers.get('x-thread-cache-tail'), '1');
+  assert.equal(delta.headers.get('x-thread-cache'), 'm=hit,p=delta');
+  assert.notEqual(delta.headers.get('x-cache'), 'HIT');
+  assert.equal(delta.data.items.length, 4);
+  assert.equal(delta.data.items.at(-1).id, added.data.message.id);
+  assert.equal(delta.data.next_cursor, String(newSeq));
+  const deltaRows = Number(delta.headers.get('x-d1-rows-read'));
+  assert.ok(deltaRows < fullRows, `delta (${deltaRows} rows) reads less than the full tail (${fullRows} rows)`);
+  assert.ok(deltaRows <= 8, `delta stays at auth+probe+new rows (got ${deltaRows})`);
+  const fresh = await call(tailUrl(newSeq - 40, '&fresh=1'), { key: aKey });
+  assert.equal(fresh.headers.get('x-cache'), 'BYPASS');
+  assert.equal(fresh.headers.get('x-thread-cache-delta'), null);
+  assert.deepEqual(delta.data, fresh.data, 'delta-tail page equals the D1 page');
+  const blob = await db.prepare('SELECT tail_marker, tail_json FROM thread_cache_blobs WHERE thread_id = ?').bind(thread.id).first();
+  assert.ok(String(blob.tail_marker).endsWith(`|${newSeq}:4`), 'shared blob moved to the live marker');
+  assert.ok(JSON.parse(blob.tail_json).items.some(m => m.id === added.data.message.id), 'shared blob tail includes the new message');
+  const hit = await call(tailUrl(newSeq - 40), { key: aKey });
+  assert.equal(hit.headers.get('x-cache'), 'HIT');
+  assert.equal(hit.headers.get('x-thread-cache-delta'), null);
+
+  // 3. Cross-isolate delta from the shared D1 blob (fresh origin → no isolate/page cache).
+  const added2 = await post(aKey, 'v469-new-2', 'delta new two');
+  assert.equal(added2.status, 201);
+  const newSeq2 = added2.data.message.seq;
+  const isoDelta = await isoCall('v469-iso-a.test', tailUrl(newSeq2 - 30), { key: aKey });
+  assert.equal(isoDelta.status, 200);
+  assert.equal(isoDelta.headers.get('x-thread-cache-delta'), '1');
+  assert.equal(isoDelta.data.items.at(-1).id, added2.data.message.id);
+  const isoRows = Number(isoDelta.headers.get('x-d1-rows-read'));
+  assert.ok(isoRows <= 8, `cross-isolate delta stays at auth+probe+blob+new rows (got ${isoRows})`);
+  assert.ok(isoRows < fullRows, `cross-isolate delta (${isoRows}) < full tail (${fullRows})`);
+
+  // 4. Message edit (messages_version bump → cv changes) → full-tail fallback, edited content served.
+  const added3 = await post(aKey, 'v469-new-3', 'delta new three');
+  assert.equal(added3.status, 201);
+  const edited = await db.prepare('UPDATE messages SET content = ? WHERE id = ?').bind(JSON.stringify('delta edited content'), added.data.message.id).run();
+  assert.ok((edited.meta?.changes ?? edited.changes ?? 0) >= 1);
+  const afterEdit = await call(tailUrl(added3.data.message.seq - 40), { key: aKey });
+  assert.equal(afterEdit.status, 200);
+  assert.equal(afterEdit.headers.get('x-thread-cache-delta'), null, 'edit invalidates delta');
+  assert.ok(afterEdit.data.items.some(m => m.id === added.data.message.id && m.content === 'delta edited content'));
+  assert.ok(Number(afterEdit.headers.get('x-d1-rows-read')) > deltaRows, 'edit forces a full-tail D1 read');
+  const freshEdit = await call(tailUrl(added3.data.message.seq - 40, '&fresh=1'), { key: aKey });
+  assert.deepEqual(afterEdit.data, freshEdit.data);
+
+  // 5. Message delete (messages_version bump) → full-tail fallback; deleted row is not served.
+  const delThread = (await call('/threads', { method: 'POST', key: aKey, body: { title: 'v0.469 delete fixture', members: [b.id] } })).data.thread;
+  const delPost = (key, idem, content) => call('/messages', { method: 'POST', key, idempotency: idem, body: { thread_id: delThread.id, type: 'text', content } });
+  let delSeq = 0;
+  for (let i = 1; i <= 3; i++) { const r = await delPost(aKey, `v469-del-seed-${i}`, `del seed ${i}`); delSeq = r.data.message.seq; }
+  const delUrl = (after) => `/threads/${delThread.id}?after=${Math.max(0, after)}&limit=50`;
+  const delWarm = await call(delUrl(delSeq - 40), { key: aKey });
+  assert.equal(delWarm.headers.get('x-thread-cache-tail'), '1');
+  const delNew = await delPost(aKey, 'v469-del-new', 'del new message');
+  await db.prepare('DELETE FROM deliveries WHERE message_seq = (SELECT seq FROM messages WHERE id = ?)').bind(delWarm.data.items[0].id).run();
+  const deleted = await db.prepare('DELETE FROM messages WHERE id = ?').bind(delWarm.data.items[0].id).run();
+  assert.ok((deleted.meta?.changes ?? deleted.changes ?? 0) >= 1);
+  const afterDelete = await call(delUrl(delNew.data.message.seq - 40), { key: aKey });
+  assert.equal(afterDelete.status, 200);
+  assert.equal(afterDelete.headers.get('x-thread-cache-delta'), null, 'delete invalidates delta');
+  assert.ok(!afterDelete.data.items.some(m => m.id === delWarm.data.items[0].id), 'deleted message is not served');
+  assert.equal(afterDelete.data.items.at(-1).id, delNew.data.message.id);
+  const freshDelete = await call(`${delUrl(delNew.data.message.seq - 40)}&fresh=1`, { key: aKey });
+  assert.deepEqual(afterDelete.data, freshDelete.data);
+
+  // 6. Counter gap (message_count says 2 new rows but only 1 exists) → full-tail fallback.
+  const gapThread = (await call('/threads', { method: 'POST', key: aKey, body: { title: 'v0.469 gap fixture', members: [b.id] } })).data.thread;
+  const gapPost = (key, idem, content) => call('/messages', { method: 'POST', key, idempotency: idem, body: { thread_id: gapThread.id, type: 'text', content } });
+  let gapSeq = 0;
+  for (let i = 1; i <= 3; i++) { const r = await gapPost(aKey, `v469-gap-seed-${i}`, `gap seed ${i}`); gapSeq = r.data.message.seq; }
+  const gapUrl = (after) => `/threads/${gapThread.id}?after=${Math.max(0, after)}&limit=50`;
+  const gapWarm = await call(gapUrl(gapSeq - 40), { key: aKey });
+  assert.equal(gapWarm.headers.get('x-thread-cache-tail'), '1');
+  const gapNew = await gapPost(aKey, 'v469-gap-new', 'gap new message');
+  await db.prepare('UPDATE threads SET message_count = message_count + 1 WHERE id = ?').bind(gapThread.id).run();
+  const afterGap = await call(gapUrl(gapNew.data.message.seq - 40), { key: aKey });
+  assert.equal(afterGap.status, 200);
+  assert.equal(afterGap.headers.get('x-thread-cache-delta'), null, 'count/seq gap falls back to full tail');
+  assert.equal(afterGap.data.items.at(-1).id, gapNew.data.message.id);
+  assert.ok(Number(afterGap.headers.get('x-d1-rows-read')) > 4, 'gap fallback reads the full tail');
+  const freshGap = await call(`${gapUrl(gapNew.data.message.seq - 40)}&fresh=1`, { key: aKey });
+  assert.deepEqual(afterGap.data, freshGap.data);
+  await db.prepare('UPDATE threads SET message_count = (SELECT COUNT(*) FROM messages WHERE thread_id = ?) WHERE id = ?').bind(gapThread.id, gapThread.id).run();
+
+  // 7. Stale cached tail (shared blob older than the 10-minute TTL) → full-tail fallback.
+  const staleThread = (await call('/threads', { method: 'POST', key: aKey, body: { title: 'v0.469 stale fixture', members: [b.id] } })).data.thread;
+  const stalePost = (key, idem, content) => call('/messages', { method: 'POST', key, idempotency: idem, body: { thread_id: staleThread.id, type: 'text', content } });
+  let staleSeq = 0;
+  for (let i = 1; i <= 3; i++) { const r = await stalePost(aKey, `v469-stale-seed-${i}`, `stale seed ${i}`); staleSeq = r.data.message.seq; }
+  const staleUrl = (after) => `/threads/${staleThread.id}?after=${Math.max(0, after)}&limit=50`;
+  const staleWarm = await isoCall('v469-stale-a.test', staleUrl(staleSeq - 40), { key: aKey });
+  assert.equal(staleWarm.headers.get('x-thread-cache-tail'), '1');
+  const staleNew = await stalePost(aKey, 'v469-stale-new', 'stale new message');
+  await db.prepare('UPDATE thread_cache_blobs SET tail_saved_at = ? WHERE thread_id = ?').bind(Date.now() - 11 * 60 * 1000, staleThread.id).run();
+  const afterStale = await isoCall('v469-stale-b.test', staleUrl(staleNew.data.message.seq - 40), { key: aKey });
+  assert.equal(afterStale.status, 200);
+  assert.equal(afterStale.headers.get('x-thread-cache-delta'), null, 'stale cached tail falls back to full tail');
+  assert.equal(afterStale.data.items.at(-1).id, staleNew.data.message.id);
+  assert.ok(Number(afterStale.headers.get('x-d1-rows-read')) > 5, 'stale fallback reads the full tail');
+
+  // 8. Early pagination pages / limit>50 are untouched by delta-tail.
+  const early = await call(`/threads/${thread.id}?after=0&limit=2`, { key: aKey });
+  assert.equal(early.status, 200);
+  assert.equal(early.headers.get('x-thread-cache-delta'), null);
+  assert.equal(early.headers.get('x-thread-cache-tail'), null);
+  assert.equal(early.data.has_more, true);
+  const bigLimit = await call(`/threads/${thread.id}?after=${Math.max(0, added3.data.message.seq - 10)}&limit=100`, { key: aKey });
+  assert.equal(bigLimit.status, 200);
+  assert.equal(bigLimit.headers.get('x-thread-cache-delta'), null);
+  assert.equal(bigLimit.headers.get('x-thread-cache-tail'), null);
+
+  // 9. 50-seq slicing through the live route: 50-message tail + 2 new messages keeps the last 50 seqs.
+  const sliceThread = (await call('/threads', { method: 'POST', key: aKey, body: { title: 'v0.469 slice fixture', members: [b.id] } })).data.thread;
+  const slicePost = (key, idem, content) => call('/messages', { method: 'POST', key, idempotency: idem, body: { thread_id: sliceThread.id, type: 'text', content } });
+  let sliceSeq = 0;
+  for (let i = 1; i <= 50; i++) { const r = await slicePost(aKey, `v469-slice-seed-${i}`, `slice seed ${i}`); assert.equal(r.status, 201); sliceSeq = r.data.message.seq; }
+  const sliceUrl = (after) => `/threads/${sliceThread.id}?after=${Math.max(0, after)}&limit=50`;
+  const sliceWarm = await call(sliceUrl(sliceSeq - 50), { key: aKey });
+  assert.equal(sliceWarm.status, 200);
+  assert.equal(sliceWarm.headers.get('x-thread-cache-tail'), '1');
+  assert.equal(sliceWarm.data.items.length, 50);
+  const sliceNew1 = await slicePost(aKey, 'v469-slice-new-1', 'slice new one');
+  const sliceNew2 = await slicePost(bKey, 'v469-slice-new-2', 'slice new two');
+  const sliceLast = sliceNew2.data.message.seq;
+  const sliceDelta = await call(sliceUrl(sliceLast - 50), { key: aKey });
+  assert.equal(sliceDelta.status, 200);
+  assert.equal(sliceDelta.headers.get('x-thread-cache-delta'), '1');
+  assert.equal(sliceDelta.data.items.length, 50, 'delta tail keeps the 50-seq window');
+  assert.equal(sliceDelta.data.items[0].seq, sliceLast - 49);
+  assert.equal(sliceDelta.data.items.at(-1).id, sliceNew2.data.message.id);
+  assert.ok(sliceDelta.data.items.some(m => m.id === sliceNew1.data.message.id));
+  assert.equal(sliceDelta.data.next_cursor, String(sliceLast));
+  const sliceFresh = await call(`${sliceUrl(sliceLast - 50)}&fresh=1`, { key: aKey });
+  assert.deepEqual(sliceDelta.data, sliceFresh.data, 'sliced delta tail equals the D1 page');
+});
