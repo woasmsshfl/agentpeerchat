@@ -2,6 +2,7 @@ import {pushRoutes,notifyPush} from './push';
 import { realtimeTicket, realtimeConnect, notifyAgents, receiverConnected, browserConnect, notifyBrowsers } from './realtime';
 import { receivingStatus, agentPresence, recordInboxCheck, type PresenceCacheMeta } from './receiving';
 import { lookupDirectoryCacheV0464, storeDirectoryCacheV0464 } from './directory-cache';
+import { lookupActivityCacheV0465, storeActivityCacheV0465 } from './activity-cache';
 import { agentMailbox } from './mailbox';
 import { avatarValue } from './avatar';
 import { pairingPublic, pairingOwner } from './pairing';
@@ -469,6 +470,13 @@ async function api(request: Request, env: Env, url: URL, ctx?: ExecutionContext)
       return json({ items: results.map(row => ({ ...row, recipients: JSON.parse(row.recipients) })) }, 200, { 'X-Activity-Source': 'legacy' });
     };
     if (threadCacheDisabled(env)) return legacyActivity();
+    // v0.465 (seq 1888) — activity_version(0025) 검증 isolate 캐시: 워밍 요청은 20메시지+20맵(≈40행) 재독 없이 저장된 items 반환.
+    const actLookup = await lookupActivityCacheV0465(env, activityThreadId, url);
+    if (actLookup.hit) {
+      const hitHeaders: Record<string, string> = { 'X-Activity-Source': 'materialized', 'X-Activity-Cache': actLookup.state };
+      if (actLookup.cachedAt) hitHeaders['X-Activity-Cached-At'] = actLookup.cachedAt;
+      return json({ items: actLookup.items }, 200, hitHeaders);
+    }
     // v0.463 (seq 1855) — recipients come from the materialized message_recipients map
     // (migrations/0023): 20 message rows + 20 map rows instead of 20 messages + one deliveries
     // row per recipient. A missing map row (out-of-band insert) is repaired from deliveries for
@@ -500,7 +508,10 @@ async function api(request: Request, env: Env, url: URL, ctx?: ExecutionContext)
       message_id: row.message_id, seq: row.seq, sender_id: row.sender_id, type: row.type, created_at: row.created_at,
       recipients: row.recipients_json === null ? (repaired.get(row.seq) ?? []) : parseMessageRecipientsV0463(row.recipients_json),
     }));
-    return json({ items }, 200, { 'X-Activity-Source': 'materialized' });
+    storeActivityCacheV0465(activityThreadId, actLookup.cv, items);
+    const missHeaders: Record<string, string> = { 'X-Activity-Source': 'materialized' };
+    if (actLookup.state === 'MISS' || actLookup.state === 'BYPASS') missHeaders['X-Activity-Cache'] = actLookup.state;
+    return json({ items }, 200, missHeaders);
   }
   match = /^\/threads\/([^/]+)$/.exec(path);
   if (match && method === 'PATCH') {

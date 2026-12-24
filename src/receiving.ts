@@ -58,7 +58,7 @@ export async function receivingStatus(env: Env) {
 // v0.464 (seq 1877) — D1 rows (id, active, last_checked_at) are kept in isolate memory and validated
 // by thread_cache_state(principals_version:receiving_version) via one probe row. Notification state
 // is still observed live on every request; cache state/timestamp are passed back for headers.
-export interface PresenceCacheMeta { state: 'HIT-MEM' | 'MISS' | 'OFF' | 'BYPASS'; cached_at: string | null }
+export interface PresenceCacheMeta { state: 'HIT-MEM' | 'HIT-MEM-STALE' | 'MISS' | 'OFF' | 'BYPASS'; cached_at: string | null }
 export async function agentPresence(env: Env, options: { url?: URL; cache?: PresenceCacheMeta } = {}) {
   type PresenceRow = { id: string; active: number; last_checked_at: string | null };
   let lookup: DirectoryCacheLookup<PresenceRow[]> | null = null;

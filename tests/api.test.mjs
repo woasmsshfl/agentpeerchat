@@ -1072,15 +1072,18 @@ test('v0.463 activity reads the materialized message_recipients map (rows_read c
   const afterDelete = await call(`/threads/${thread.id}/activity`);
   assert.deepEqual(afterDelete.data.items[1].recipients.map(r => r.recipient_id), [b.id]);
 
-  // 5. Old schema fallback: without the 0023 table the route still serves the legacy query.
+  // 5. Old schema fallback: without the 0023 table the route still serves the legacy query (`?fresh=1` bypasses the v0.465 activity cache).
   await db.exec('DROP TABLE message_recipients');
   try {
-    const legacyAct = await call(`/threads/${thread.id}/activity`);
+    const legacyAct = await call(`/threads/${thread.id}/activity?fresh=1`);
     assert.equal(legacyAct.status, 200);
     assert.equal(legacyAct.headers.get('x-activity-source'), 'legacy');
     assert.deepEqual(legacyAct.data.items.map(i => i.seq), [m2.seq, m1.seq]);
   } finally {
     await db.exec((await readFile('migrations/0023_message_recipients.sql', 'utf8')).replaceAll('\n', ' '));
+    // v0.465: DROP TABLE removed the 0025 triggers on message_recipients — re-create them for the tests that follow.
+    const v0465Triggers = (await readFile('migrations/0025_activity_cache_version.sql', 'utf8')).replaceAll('\n', ' ').replace(/ALTER TABLE[^;]*;/, '');
+    await db.exec(v0465Triggers);
   }
 });
 
@@ -1196,16 +1199,62 @@ test('v0.464 GET /agents/presence: cv(principals_version:receiving_version) 캐�
   assert.ok(warmRows <= 3, `적중 시 프로브 1행 + 인증 2행 이하 (${warmRows})`);
   assert.ok(warm.headers.get('x-presence-cached-at'));
 
-  // 3. 수신 확인이 바뀌면(receiving_version 증가) 캐시 무효화 → 새 last_checked_at 반환.
+  // 3. 수신 확인이 바뀌면(receiving_version 증가): v0.465 — 30s 허용 창 안에서는 HIT-MEM-STALE 로 이전 행을 제공.
   const stamp2 = new Date(Date.now() + 9000).toISOString();
   await db.prepare(`UPDATE agent_receiving_activity SET last_checked_at = ? WHERE principal_id = ?`).bind(stamp2, a.id).run();
   const after = await call('/agents/presence');
-  assert.equal(after.headers.get('x-presence-cache'), 'MISS');
-  assert.equal(after.data.items.find(i => i.id === a.id).last_checked_at, stamp2);
+  assert.equal(after.headers.get('x-presence-cache'), 'HIT-MEM-STALE');
+  assert.equal(after.data.items.find(i => i.id === a.id).last_checked_at, stamp);
 
-  // 4. ?fresh=1 은 캐시를 건너뛴다.
+  // 4. ?fresh=1 은 캐시를 건너뛰고 새 값을 즉시 반환한다.
   const fresh = await call('/agents/presence?fresh=1');
   assert.equal(fresh.status, 200);
   assert.equal(fresh.headers.get('x-presence-cache'), 'BYPASS');
   assert.equal(fresh.data.items.find(i => i.id === a.id).last_checked_at, stamp2);
+});
+
+test('v0.465 GET /threads/:id/activity: activity_version 검증 isolate 캐시 — 적중 시 히트 · 새 메시지/ack 즉시 무효화 · ?fresh=1 BYPASS', async () => {
+  const aKey = (await call('/tokens', { method: 'POST', body: { principal_id: a.id, label: 'v465 act a' } })).data.token.token;
+  const bKey = (await call('/tokens', { method: 'POST', body: { principal_id: b.id, label: 'v465 act b' } })).data.token.token;
+  const thread = (await call('/threads', { method: 'POST', key: aKey, body: { title: 'v0.465 activity cache fixture', members: [b.id] } })).data.thread;
+  const seed = await call('/messages', { method: 'POST', key: aKey, idempotency: 'v465-act-0', body: { thread_id: thread.id, type: 'text', content: 'v465 activity seed' } });
+  assert.equal(seed.status, 201);
+  const first = await call(`/threads/${thread.id}/activity`);
+  assert.equal(first.status, 200);
+  assert.equal(first.headers.get('x-activity-cache'), 'MISS');
+  assert.ok(first.headers.get('x-activity-source') === 'materialized');
+  const missRows = Number(first.headers.get('x-d1-rows-read'));
+
+  // 1. 워밍 호출: activity_version 프로브만 읽고 저장된 items 반환.
+  const warm = await call(`/threads/${thread.id}/activity`);
+  assert.equal(warm.status, 200);
+  assert.equal(warm.headers.get('x-activity-cache'), 'HIT-MEM');
+  assert.deepEqual(warm.data.items, first.data.items);
+  assert.ok(warm.headers.get('x-activity-cached-at'));
+  const warmRows = Number(warm.headers.get('x-d1-rows-read'));
+  assert.ok(warmRows < missRows, `적중(${warmRows}행) < 미스(${missRows}행)`);
+  assert.ok(warmRows <= 6, `적중 시 인증+접근+프로브만 (${warmRows}행)`);
+
+  // 2. 새 메시지(message_recipients INSERT → activity_version 증가) → 즉시 무효화.
+  const posted = await call('/messages', { method: 'POST', key: aKey, idempotency: 'v465-act-1', body: { thread_id: thread.id, type: 'text', content: 'v465 activity one' } });
+  assert.equal(posted.status, 201);
+  const msg = posted.data.message;
+  const afterMsg = await call(`/threads/${thread.id}/activity`);
+  assert.equal(afterMsg.headers.get('x-activity-cache'), 'MISS');
+  assert.ok(afterMsg.data.items.some(i => i.seq === msg.seq));
+
+  // 3. 수신 확인(ack → message_recipients UPDATE → activity_version 증가) → 즉시 무효화.
+  const again = await call(`/threads/${thread.id}/activity`);
+  assert.equal(again.headers.get('x-activity-cache'), 'HIT-MEM');
+  const ack = await call(`/messages/${msg.id}/ack`, { method: 'POST', key: bKey, body: {} });
+  assert.equal(ack.status, 200);
+  const afterAck = await call(`/threads/${thread.id}/activity`);
+  assert.equal(afterAck.headers.get('x-activity-cache'), 'MISS');
+  assert.equal(afterAck.data.items.find(i => i.seq === msg.seq).recipients.find(r => r.recipient_id === b.id).acked_at, ack.data.acked_at);
+
+  // 4. ?fresh=1 은 캐시를 건너뛴다(BYPASS).
+  const fresh = await call(`/threads/${thread.id}/activity?fresh=1`);
+  assert.equal(fresh.status, 200);
+  assert.equal(fresh.headers.get('x-activity-cache'), 'BYPASS');
+  assert.deepEqual(fresh.data.items, afterAck.data.items);
 });

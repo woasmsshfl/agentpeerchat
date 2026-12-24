@@ -16,6 +16,15 @@ import type { Env } from './types';
 
 export const V0464_DIRECTORY_CACHE_VERSION = 'v0.464';
 export const V0464_DIRECTORY_TTL_MS = 10 * 60 * 1000; // storage/safety backstop; cv invalidates first
+// v0.465 (seq 1888) — presence rows (last_checked_at) are observation data: when only
+// receiving_version changed (agent inbox checks coalesced every ≥30s), a cached presence row
+// up to this long is served as HIT-MEM-STALE instead of re-reading every agent row on each poll.
+// principals_version changes (agent added/renamed/archived) always invalidate immediately.
+export const V0465_PRESENCE_RECEIVING_TOLERANCE_MS = 30 * 1000;
+
+function principalsVersionOf(cv: string): string {
+  return String(cv).split(':')[0];
+}
 
 type DirectoryKind = 'principals' | 'presence';
 
@@ -54,7 +63,7 @@ export interface DirectoryCacheLookup<T> {
   rows?: T;
   cv: string | null;
   cachedAt: string | null;
-  state: 'HIT-MEM' | 'MISS' | 'OFF' | 'BYPASS';
+  state: 'HIT-MEM' | 'HIT-MEM-STALE' | 'MISS' | 'OFF' | 'BYPASS';
 }
 
 /** 캐시 조회(프로브 1행). 적중 시 rows/cachedAt 을, 미스 시 저장에 쓸 cv 를 돌려준다. */
@@ -63,8 +72,18 @@ export async function lookupDirectoryCacheV0464<T>(env: Env, kind: DirectoryKind
   const cv = await probeDirectoryCvV0464(env, kind);
   if (cv === null) return { hit: false, cv: null, cachedAt: null, state: 'OFF' };
   const entry = isolateCache.get(kind);
-  if (entry && entry.cv === cv && Date.now() - entry.at < V0464_DIRECTORY_TTL_MS) {
+  const age = entry ? Date.now() - entry.at : Infinity;
+  if (entry && entry.cv === cv && age < V0464_DIRECTORY_TTL_MS) {
     return { hit: true, rows: entry.rows as T, cv, cachedAt: new Date(entry.at).toISOString(), state: 'HIT-MEM' };
+  }
+  // v0.465 — presence: 수신 확인(receiving_version)만 바뀼 경우 짧은 허용 창 동안은 이전 행을 그대로 제공.
+  if (
+    entry &&
+    kind === 'presence' &&
+    age < V0465_PRESENCE_RECEIVING_TOLERANCE_MS &&
+    principalsVersionOf(entry.cv) === principalsVersionOf(cv)
+  ) {
+    return { hit: true, rows: entry.rows as T, cv: entry.cv, cachedAt: new Date(entry.at).toISOString(), state: 'HIT-MEM-STALE' };
   }
   return { hit: false, cv, cachedAt: null, state: 'MISS' };
 }
