@@ -222,6 +222,52 @@ export async function writeThreadTailBlobV0462(env: { DB: D1Database }, threadId
   } catch { return false; /* migration 0021 missing: isolate cache still works */ }
 }
 
+/* ---------------------------------------------------------------------
+ * v0.462 — D1-backed immutable page blobs (thread_page_blobs, PK thread_id+cache_key)
+ * ---------------------------------------------------------------------
+ * Full-history pagination by the browser UI (limit=100 from after=0) asks for early pages that
+ * are outside the 50-message tail window and were re-read from D1 after every new message marker.
+ * A page with has_more=true never changes while cv is unchanged (appends get higher seq; message
+ * edits/deletes bump messages_version), so its JSON is stored once and later loads read 1 row
+ * instead of ~101. End-of-thread pages (has_more=false) are not stored. */
+export const THREAD_PAGE_BLOB_TTL_MS = 60 * 60 * 1000;
+export const THREAD_PAGE_BLOB_MAX_CHARS_V0462 = 256 * 1024;
+
+export async function readThreadPageBlobV0462(
+  env: { DB: D1Database }, threadId: string, after: number, limit: number, cv: string, marker: string, now: number
+): Promise<Page<Message> | null> {
+  try {
+    const row = await env.DB.prepare(
+      `SELECT marker, page_json, saved_at FROM thread_page_blobs WHERE thread_id = ? AND cache_key = ?`
+    ).bind(threadId, `${after}:${limit}`).first<Record<string, unknown>>();
+    if (!row || typeof row.page_json !== 'string') return null;
+    const savedAt = Number(row.saved_at) || 0;
+    if (!(savedAt > 0) || now - savedAt > THREAD_PAGE_BLOB_TTL_MS) return null;
+    const parsed = JSON.parse(row.page_json) as Page<Message>;
+    if (!parsed || !Array.isArray(parsed.items) || typeof parsed.has_more !== 'boolean') return null;
+    // Immutable complete page → cv; end-of-thread page → exact live marker.
+    const expected = parsed.has_more === true ? cv : marker;
+    return String(row.marker ?? '') === expected ? parsed : null;
+  } catch { return null; }
+}
+
+export async function writeThreadPageBlobV0462(
+  env: { DB: D1Database }, threadId: string, after: number, limit: number, cv: string, page: Page<Message>, now: number
+): Promise<boolean> {
+  try {
+    if (!page || page.has_more !== true) return false;
+    const json = JSON.stringify(page);
+    if (json.length > THREAD_PAGE_BLOB_MAX_CHARS_V0462) return false;
+    await env.DB.prepare(
+      `INSERT INTO thread_page_blobs (thread_id, cache_key, marker, page_json, saved_at)
+       VALUES (?, ?, ?, ?, ?)
+       ON CONFLICT(thread_id, cache_key) DO UPDATE SET
+         marker = excluded.marker, page_json = excluded.page_json, saved_at = excluded.saved_at`
+    ).bind(threadId, `${after}:${limit}`, cv, json, now).run();
+    return true;
+  } catch { return false; /* migration 0022 missing: isolate cache still works */ }
+}
+
 export async function readThreadMembersCacheV0459(origin: string, threadId: string, cv: string, now: number): Promise<Principal[] | null> {
   const text = await readThreadCacheEntry(threadCacheKey(origin, 'members', threadId), THREAD_MEMBERS_TTL_MS, now);
   if (!text) return null;

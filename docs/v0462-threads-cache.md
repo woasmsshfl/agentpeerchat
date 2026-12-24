@@ -43,3 +43,18 @@
 
 - `THREAD_CACHE_V0459=off` → 즉시 v0.454 레거시 경로.
 - `git revert <v0.462 커밋>` 후 push/`wrangler deploy`. 0021은 가산적 테이블이라 남아도 무해(새 코드만 무시).
+
+## 2b) 추가 원인 — 브라우저 전체 이력 재적재(`after=0&limit=100`)와 `thread_page_blobs` (migrations/0022)
+
+라이브 실측에서 새 메시지 마커와 무관하게 반복되는 큰 읽기(1회 ≈1,900행)가 확인됐다.
+브라우저 UI(`public/app.js` `selectThread` → `loadMessages`)는 쓰레드를 선택/페이지 로드할 때 `state.cursor='0'`부터
+`allPages('/threads/:id', '0')`로 **100건 페이지(limit=100)** 를 끝까지 순회한다(1,838건 → 19페이지 × ≈101행 ≈ 1,900행).
+이 페이지들은 tail-50 창 밖이고, 새 메시지 마커마다 기존 페이지 캐시가 무효화되어 매 번 다시 읽혔다.
+
+- `migrations/0022_thread_page_blobs.sql`: `thread_page_blobs(thread_id, cache_key, marker, page_json, saved_at, PK(thread_id, cache_key))`.
+- `src/thread-cache.ts`: `readThreadPageBlobV0462` / `writeThreadPageBlobV0462`.
+  - **`has_more=true` 인 완전한 페이지**만 저장(append 는 더 큰 seq 만 추가하므로 내용 불변; 메시지 UPDATE/DELETE 는 `messages_version` 트리거로 `cv` 가 바뀌어 즉시 무효화). 종단 페이지(`has_more=false`)는 저장하지 않는다.
+  - 검증: `has_more=true` 페이지는 `cv`, 종단 페이지는 정확한 페이지 마커. `saved_at` TTL 1시간 백스톱(API 밖 직접 INSERT 대비).
+- `src/index.ts`: 페이지 미스 경로에서 `after + limit < last_message_seq`(초기 페이지)일 때만 D1 페이지 blob 조회(1행) → 히트 시 `X-Cache: HIT`, isolate 페이지 캐시에도 기록. D1 미스면 기존 `store.listThread` 후 blob 저장.
+- 효과: 첫 재적재에서 페이지 blob을 채운 뒤 같은 스레드 전체 이력 재적재는 페이지당 1행(≈19행/전체 로드), 새 메시지가 와도 초기 페이지는 그대로 히트. 마지막 페이지(≤100행)만 새로 읽는다.
+- 테스트: `tests/api.test.mjs` — `v0.462 thread_page_blobs serves immutable full-history pages across isolates ...` (다른 origin에서 페이지 blob 히트 ≤6행 · append 후에도 초기 페이지 불변 · 메시지 수정 시 cv 변경으로 즉시 재읽기).

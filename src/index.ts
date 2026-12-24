@@ -6,7 +6,7 @@ import { avatarValue } from './avatar';
 import { pairingPublic, pairingOwner } from './pairing';
 import { ownerLoginRedeem, ownerLoginAgent } from './owner-login';
 import type { Env, Message, Page, Principal } from './types';
-import { deriveThreadPageFromTailV0460, ifNoneMatchThreadV0459, isFreshThreadRequest, parseThreadMembersBlobV0462, parseThreadTailBlobV0462, probeThreadV0459, readThreadBlobsV0462, readThreadMembersCacheV0459, readThreadPageCacheV0459, readThreadTailCacheV0460, threadCacheDisabled, threadEtagV0459, writeThreadMembersBlobV0462, writeThreadMembersCacheV0459, writeThreadPageCacheV0459, writeThreadTailBlobV0462, writeThreadTailCacheV0460, THREAD_TAIL_LIMIT_V0460, THREAD_TAIL_WINDOW_V0460, type ThreadBlobRowV0462, type ThreadProbe } from './thread-cache';
+import { deriveThreadPageFromTailV0460, ifNoneMatchThreadV0459, isFreshThreadRequest, parseThreadMembersBlobV0462, parseThreadTailBlobV0462, probeThreadV0459, readThreadBlobsV0462, readThreadMembersCacheV0459, readThreadPageBlobV0462, readThreadPageCacheV0459, readThreadTailCacheV0460, threadCacheDisabled, threadEtagV0459, writeThreadMembersBlobV0462, writeThreadMembersCacheV0459, writeThreadPageBlobV0462, writeThreadPageCacheV0459, writeThreadTailBlobV0462, writeThreadTailCacheV0460, THREAD_TAIL_LIMIT_V0460, THREAD_TAIL_WINDOW_V0460, type ThreadBlobRowV0462, type ThreadProbe } from './thread-cache';
 import { D1MessageStore, IdempotencyConflict } from './store';
 import { ApiError, authenticate, browserSessionToken, body, checkOrigin, equalsSecret, fail, hash, human, id, ids, mintToken, owner, pagination, secret, sessionCookie, str } from './security';
 import pkg from '../package.json';
@@ -464,9 +464,22 @@ async function api(request: Request, env: Env, url: URL, ctx?: ExecutionContext)
         await writeThreadPageCacheV0459(url.origin, threadId, after, limit, probe.marker, derived, nowMs);
       }
     }
+    // v0.462 — full-history pagination (browser UI: after=0&limit=100 → 19 pages) asks for early pages
+    // that are outside the tail window. Immutable full pages (has_more) are kept in D1 page blobs and
+    // validated by cv; 1 row instead of ~101 per page after a new message marker.
+    const lastSeqNow = Number(probe.row.last_message_seq ?? 0);
+    if (!page && !bypass && after + limit < lastSeqNow) {
+      const blobPage = await readThreadPageBlobV0462(env, threadId, after, limit, probe.cv, probe.marker, nowMs);
+      if (blobPage) {
+        page = blobPage;
+        pageHit = true;
+        await writeThreadPageCacheV0459(url.origin, threadId, after, limit, probe.marker, blobPage, nowMs);
+      }
+    }
     if (!page) {
       page = await store.listThread(threadId, after, limit);
       await writeThreadPageCacheV0459(url.origin, threadId, after, limit, probe.marker, page, nowMs);
+      await writeThreadPageBlobV0462(env, threadId, after, limit, probe.cv, page, nowMs);
     }
     const pageResult: Page<Message> = page;
     const body = JSON.stringify({ thread: { ...viewerTitle(probe.row, membersList, p.id), members: membersList }, ...pageResult });

@@ -971,3 +971,60 @@ test('v0.462 thread_cache_blobs shares marker-validated members/tail across isol
     await db.exec((await readFile('migrations/0021_thread_state_blobs.sql', 'utf8')).replaceAll('\n', ' '));
   }
 });
+
+test('v0.462 thread_page_blobs serves immutable full-history pages across isolates (cv-validated) and invalidates on message edits', async () => {
+  const isoCall = async (host, path, { method = 'GET', key = ownerKey, body, idempotency } = {}) => {
+    const response = await mf.dispatchFetch(`https://${host}/api/v1${path}`, {
+      method, headers: { ...(key ? { Authorization: `Bearer ${key}` } : {}),
+        ...(body === undefined ? {} : { 'Content-Type': 'application/json' }),
+        ...(idempotency ? { 'Idempotency-Key': idempotency } : {}) },
+      body: body === undefined ? undefined : JSON.stringify(body),
+    });
+    return { status: response.status, data: await response.json(), headers: response.headers };
+  };
+  const table = await db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'thread_page_blobs'").first();
+  assert.equal(table?.name, 'thread_page_blobs');
+
+  const aKey = (await call('/tokens', { method: 'POST', body: { principal_id: a.id, label: 'v462p a' } })).data.token.token;
+  const bKey = (await call('/tokens', { method: 'POST', body: { principal_id: b.id, label: 'v462p b' } })).data.token.token;
+  const thread = (await call('/threads', { method: 'POST', key: aKey, body: { title: 'v0.462 page blob fixture', members: [b.id] } })).data.thread;
+  const post = (idem, content) => call('/messages', { method: 'POST', key: aKey, idempotency: idem, body: { thread_id: thread.id, type: 'text', content } });
+  for (let i = 1; i <= 6; i++) assert.equal((await post(`v462p-seed-${i}`, `page seed ${i}`)).status, 201);
+  const pageUrl = `/threads/${thread.id}?after=0&limit=2`;
+
+  // 1. First isolate reads the early page from D1 (has_more=true → writes the immutable page blob).
+  const p1 = await isoCall('page-iso-a.test', pageUrl, { key: aKey });
+  assert.equal(p1.status, 200);
+  assert.equal(p1.data.items.length, 2);
+  assert.equal(p1.data.has_more, true);
+  assert.equal(p1.headers.get('x-cache'), 'MISS');
+  const blobCount = await db.prepare('SELECT COUNT(*) AS n FROM thread_page_blobs WHERE thread_id = ?').bind(thread.id).first();
+  assert.equal(blobCount.n, 1, 'immutable full page is stored in D1');
+
+  // 2. A fresh origin (new isolate) serves the same early page from the page blob: 1 row instead of 2+ message rows.
+  const p2 = await isoCall('page-iso-b.test', pageUrl, { key: aKey });
+  assert.equal(p2.status, 200);
+  assert.equal(p2.headers.get('x-cache'), 'HIT');
+  assert.ok(Number(p2.headers.get('x-d1-rows-read')) <= 6, `page-blob hit stays at auth+probe+blob rows (got ${p2.headers.get('x-d1-rows-read')})`);
+  assert.deepEqual(p2.data, p1.data);
+
+  // 3. Appending a new message does NOT invalidate the early immutable page (cv unchanged).
+  const added = await post('v462p-new', 'new page message');
+  assert.equal(added.status, 201);
+  const p3 = await isoCall('page-iso-c.test', pageUrl, { key: aKey });
+  assert.equal(p3.status, 200);
+  assert.equal(p3.headers.get('x-cache'), 'HIT');
+  assert.equal(p3.headers.get('x-thread-cache-tail') === null || p3.headers.get('x-thread-cache-tail') === '1', true);
+  assert.deepEqual(p3.data.items, p1.data.items, 'early page items are unchanged by appends');
+  assert.equal(p3.data.next_cursor, p1.data.next_cursor);
+  assert.equal(p3.data.has_more, true);
+  assert.equal(p3.data.thread.last_message_seq, added.data.message.seq, 'live thread row is still fresh');
+
+  // 4. cv change via message edit (messages_version trigger) invalidates the page blob — fresh content is served.
+  const edited = await db.prepare("UPDATE messages SET content = ? WHERE id = ?").bind(JSON.stringify('edited content'), p1.data.items[0].id).run();
+  assert.ok((edited.meta?.changes ?? edited.changes ?? 0) >= 1);
+  const p4 = await isoCall('page-iso-d.test', pageUrl, { key: aKey });
+  assert.equal(p4.status, 200);
+  assert.equal(p4.data.items[0].content, 'edited content');
+  assert.ok(Number(p4.headers.get('x-d1-rows-read')) > Number(p2.headers.get('x-d1-rows-read')), 'edited page is re-read from D1');
+});
