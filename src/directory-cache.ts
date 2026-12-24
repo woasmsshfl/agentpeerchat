@@ -20,7 +20,10 @@ export const V0464_DIRECTORY_TTL_MS = 10 * 60 * 1000; // storage/safety backstop
 // receiving_version changed (agent inbox checks coalesced every ≥30s), a cached presence row
 // up to this long is served as HIT-MEM-STALE instead of re-reading every agent row on each poll.
 // principals_version changes (agent added/renamed/archived) always invalidate immediately.
+// v0.466 (seq 1895) — HIT-MEM-STALE 대신 receiving_version만 바뀐 경우 agent_receiving_activity만
+// 증분 조회해 이전 행의 last_checked_at만 갱신한다(HIT-MEM-INCR · 지연 없음 · 실측 ~5행 vs ~25행).
 export const V0465_PRESENCE_RECEIVING_TOLERANCE_MS = 30 * 1000;
+export const V0466_PRESENCE_INCREMENTAL_VERSION = 'v0.466';
 
 function principalsVersionOf(cv: string): string {
   return String(cv).split(':')[0];
@@ -63,7 +66,10 @@ export interface DirectoryCacheLookup<T> {
   rows?: T;
   cv: string | null;
   cachedAt: string | null;
-  state: 'HIT-MEM' | 'HIT-MEM-STALE' | 'MISS' | 'OFF' | 'BYPASS';
+  state: 'HIT-MEM' | 'HIT-MEM-STALE' | 'HIT-MEM-INCR' | 'MISS' | 'OFF' | 'BYPASS';
+  /** v0.466 — MISS 이지만 principals_version 이 같은 이전 캐시가 있으면 증분 갱신용으로 넘긴다. */
+  previous?: T;
+  previousCachedAt?: string | null;
 }
 
 /** 캐시 조회(프로브 1행). 적중 시 rows/cachedAt 을, 미스 시 저장에 쓸 cv 를 돌려준다. */
@@ -76,14 +82,10 @@ export async function lookupDirectoryCacheV0464<T>(env: Env, kind: DirectoryKind
   if (entry && entry.cv === cv && age < V0464_DIRECTORY_TTL_MS) {
     return { hit: true, rows: entry.rows as T, cv, cachedAt: new Date(entry.at).toISOString(), state: 'HIT-MEM' };
   }
-  // v0.465 — presence: 수신 확인(receiving_version)만 바뀼 경우 짧은 허용 창 동안은 이전 행을 그대로 제공.
-  if (
-    entry &&
-    kind === 'presence' &&
-    age < V0465_PRESENCE_RECEIVING_TOLERANCE_MS &&
-    principalsVersionOf(entry.cv) === principalsVersionOf(cv)
-  ) {
-    return { hit: true, rows: entry.rows as T, cv: entry.cv, cachedAt: new Date(entry.at).toISOString(), state: 'HIT-MEM-STALE' };
+  // v0.466 — presence: principals_version 이 같고 receiving_version 만 바뀐 경우, 이전 행을 넘겨
+  // activity 테이블만 증분 조회하게 한다(지연 없음 · 전체 조인 재조회 대신).
+  if (entry && kind === 'presence' && age < V0464_DIRECTORY_TTL_MS && principalsVersionOf(entry.cv) === principalsVersionOf(cv)) {
+    return { hit: false, cv, cachedAt: null, state: 'MISS', previous: entry.rows as T, previousCachedAt: new Date(entry.at).toISOString() };
   }
   return { hit: false, cv, cachedAt: null, state: 'MISS' };
 }

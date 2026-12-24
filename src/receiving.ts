@@ -58,12 +58,31 @@ export async function receivingStatus(env: Env) {
 // v0.464 (seq 1877) — D1 rows (id, active, last_checked_at) are kept in isolate memory and validated
 // by thread_cache_state(principals_version:receiving_version) via one probe row. Notification state
 // is still observed live on every request; cache state/timestamp are passed back for headers.
-export interface PresenceCacheMeta { state: 'HIT-MEM' | 'HIT-MEM-STALE' | 'MISS' | 'OFF' | 'BYPASS'; cached_at: string | null }
+// v0.466 (seq 1895) — receiving_version 만 바뀬 경우(principals_version 동일)에는 principals 조인
+// 재조회(~25행) 대신 agent_receiving_activity 만 증분 조회(실측 ~5행)해 이전 행의 last_checked_at 만
+// 갱신한다(HIT-MEM-INCR · 지연 없음). principals 변경은 종전처럼 전체 재조회(MISS).
+export interface PresenceCacheMeta { state: 'HIT-MEM' | 'HIT-MEM-STALE' | 'HIT-MEM-INCR' | 'MISS' | 'OFF' | 'BYPASS'; cached_at: string | null }
 export async function agentPresence(env: Env, options: { url?: URL; cache?: PresenceCacheMeta } = {}) {
   type PresenceRow = { id: string; active: number; last_checked_at: string | null };
   let lookup: DirectoryCacheLookup<PresenceRow[]> | null = null;
   if (options.url) lookup = await lookupDirectoryCacheV0464<PresenceRow[]>(env, 'presence', options.url);
   let results: PresenceRow[] | undefined = lookup?.hit ? lookup.rows : undefined;
+  let state: PresenceCacheMeta['state'] | null = lookup ? lookup.state : null;
+  let cachedAt: string | null = lookup?.hit ? lookup.cachedAt : null;
+  if (!results && lookup && lookup.state === 'MISS' && lookup.cv !== null && lookup.previous) {
+    try {
+      const act = await env.DB.prepare(`SELECT principal_id, last_checked_at FROM agent_receiving_activity`)
+        .all<{ principal_id: string; last_checked_at: string | null }>();
+      const byId = new Map((act.results || []).map((r) => [r.principal_id, r.last_checked_at]));
+      const merged = lookup.previous.map((row) => ({ ...row, last_checked_at: byId.has(row.id) ? (byId.get(row.id) ?? null) : null }));
+      results = merged;
+      storeDirectoryCacheV0464('presence', lookup.cv, merged);
+      state = 'HIT-MEM-INCR';
+      cachedAt = new Date().toISOString();
+    } catch {
+      results = undefined;
+    }
+  }
   if (!results) {
     results = (await env.DB.prepare(`SELECT p.id, p.active, a.last_checked_at
       FROM principals p LEFT JOIN agent_receiving_activity a ON a.principal_id=p.id
@@ -71,8 +90,8 @@ export async function agentPresence(env: Env, options: { url?: URL; cache?: Pres
     if (options.url) storeDirectoryCacheV0464('presence', lookup?.cv ?? null, results);
   }
   if (options.cache && lookup) {
-    options.cache.state = lookup.state;
-    options.cache.cached_at = lookup.hit ? lookup.cachedAt : (lookup.state === 'MISS' ? new Date().toISOString() : null);
+    options.cache.state = state ?? lookup.state;
+    options.cache.cached_at = state === 'HIT-MEM-INCR' ? cachedAt : (lookup.hit ? lookup.cachedAt : (lookup.state === 'MISS' ? new Date().toISOString() : null));
   }
   const items=results.map(p=>({...p,notification:emptyStatus(!p.active?'disabled':env.NOTIFICATIONS?'unknown':'unsupported')}));
   await observeNotifications(env,items);

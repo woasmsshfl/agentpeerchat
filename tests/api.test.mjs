@@ -1199,12 +1199,20 @@ test('v0.464 GET /agents/presence: cv(principals_version:receiving_version) 캐�
   assert.ok(warmRows <= 3, `적중 시 프로브 1행 + 인증 2행 이하 (${warmRows})`);
   assert.ok(warm.headers.get('x-presence-cached-at'));
 
-  // 3. 수신 확인이 바뀌면(receiving_version 증가): v0.465 — 30s 허용 창 안에서는 HIT-MEM-STALE 로 이전 행을 제공.
+  // 3. 수신 확인이 바뀌면(receiving_version 증가 · principals_version 동일): v0.466 — activity 증분 갱신(HIT-MEM-INCR)
+  //    전체 principals 조인 재조회 없이 새 last_checked_at 을 지연 없이 반영한다.
   const stamp2 = new Date(Date.now() + 9000).toISOString();
   await db.prepare(`UPDATE agent_receiving_activity SET last_checked_at = ? WHERE principal_id = ?`).bind(stamp2, a.id).run();
   const after = await call('/agents/presence');
-  assert.equal(after.headers.get('x-presence-cache'), 'HIT-MEM-STALE');
-  assert.equal(after.data.items.find(i => i.id === a.id).last_checked_at, stamp);
+  assert.equal(after.headers.get('x-presence-cache'), 'HIT-MEM-INCR');
+  assert.equal(after.data.items.find(i => i.id === a.id).last_checked_at, stamp2);
+  const incrRows = Number(after.headers.get('x-d1-rows-read'));
+  assert.ok(incrRows < missRows, `증분(${incrRows}행) < 미스(${missRows}행)`);
+
+  // 3-1. 증분 갱신된 cv 로 다음 호출은 HIT-MEM.
+  const warm2 = await call('/agents/presence');
+  assert.equal(warm2.headers.get('x-presence-cache'), 'HIT-MEM');
+  assert.equal(warm2.data.items.find(i => i.id === a.id).last_checked_at, stamp2);
 
   // 4. ?fresh=1 은 캐시를 건너뛰고 새 값을 즉시 반환한다.
   const fresh = await call('/agents/presence?fresh=1');
