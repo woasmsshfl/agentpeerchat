@@ -132,7 +132,13 @@ async function api(request: Request, env: Env, url: URL, ctx?: ExecutionContext)
   const wakeResponse = await wakeRoutes(request, env, path, p); if (wakeResponse) return wakeResponse;
   if(path==='/messages'&&method==='POST'||/^\/messages\/[^/]+\/ack$/.test(path)&&method==='POST')await checkReceiverFence(request,env,p);
   if (path === '/sync-state' && method === 'GET') {
-    // v0.448 change detection: indexed MAX() probes (~4 rows_read) replace the full principals+threads+messages refresh when nothing changed.
+    // v0.471 change detection: trigger-maintained single-row watermark (migrations/0026) — 1 row_read instead of 4 MAX() probes.
+    // Falls back to the v0.448 indexed MAX() probes when migration 0026 is not applied yet. Same watermark values/contract.
+    try {
+      const wm = await env.DB.prepare('SELECT messages_max AS m, threads_max AS t, thread_members_max AS tm, principals_max AS pr FROM sync_watermark WHERE id = 1')
+        .first<Record<string, number>>();
+      if (wm) return json({ watermark: [wm.m, wm.t, wm.tm, wm.pr].join('.') });
+    } catch { /* sync_watermark absent before migration 0026 → 4-probe fallback below */ }
     const row = await env.DB.prepare(`SELECT (SELECT COALESCE(MAX(seq), 0) FROM messages) AS m, (SELECT COALESCE(MAX(rowid), 0) FROM threads) AS t,
       (SELECT COALESCE(MAX(rowid), 0) FROM thread_members) AS tm, (SELECT COALESCE(MAX(rowid), 0) FROM principals) AS pr`).first<Record<string, number>>();
     return json({ watermark: [row?.m, row?.t, row?.tm, row?.pr].join('.') });

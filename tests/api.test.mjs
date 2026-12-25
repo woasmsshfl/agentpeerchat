@@ -1460,3 +1460,105 @@ test('v0.469 threads/:id delta-tail: new seq append · 50-seq slicing · full-ta
   const sliceFresh = await call(`${sliceUrl(sliceLast - 50)}&fresh=1`, { key: aKey });
   assert.deepEqual(sliceDelta.data, sliceFresh.data, 'sliced delta tail equals the D1 page');
 });
+
+test('v0.471 sync-state watermark is served from the trigger-maintained one-row table (3 rows_read vs 6) with identical values and 4-MAX fallback', async () => {
+  const probe = async () => db.prepare(`SELECT (SELECT COALESCE(MAX(seq), 0) FROM messages) AS m, (SELECT COALESCE(MAX(rowid), 0) FROM threads) AS t,
+    (SELECT COALESCE(MAX(rowid), 0) FROM thread_members) AS tm, (SELECT COALESCE(MAX(rowid), 0) FROM principals) AS pr`).first();
+  const wmRow = async () => db.prepare('SELECT messages_max AS m, threads_max AS t, thread_members_max AS tm, principals_max AS pr FROM sync_watermark WHERE id = 1').first();
+  const fmt = r => [r.m, r.t, r.tm, r.pr].join('.');
+  const check = async (label) => {
+    const expected = fmt(await probe());
+    const res = await call('/sync-state');
+    assert.equal(res.status, 200);
+    assert.equal(res.data.watermark, expected, `${label}: watermark equals the 4-MAX value`);
+    assert.match(res.data.watermark, /^\d+\.\d+\.\d+\.\d+$/);
+    assert.equal(res.headers.get('x-d1-rows-read'), '3', `${label}: auth(2 rows) + single watermark row(1 row)`);
+    assert.equal(fmt(await wmRow()), expected, `${label}: maintained row equals the 4-MAX value`);
+    return res.data.watermark;
+  };
+
+  // 1. Response contract and cost: idle polls read 3 rows (was 6: auth 2 + four MAX() probes 4) and keep the same watermark.
+  const w0 = await check('initial');
+  const idle = await call('/sync-state');
+  assert.equal(idle.data.watermark, w0);
+  assert.equal(idle.headers.get('x-d1-rows-read'), '3');
+  // The metered query count is unchanged (auth + 1 watermark query = 2 queries per request).
+  const usageBefore = (await call('/d1-usage')).data.paths.find(p => p.path === 'GET /sync-state');
+  await call('/sync-state');
+  const usageAfter = (await call('/d1-usage')).data.paths.find(p => p.path === 'GET /sync-state');
+  assert.equal(usageAfter.queries - usageBefore.queries, 2, 'one auth query + one watermark query');
+  assert.equal(usageAfter.rows_read - usageBefore.rows_read, 3, '3 rows_read per sync-state request');
+
+  // 2. Route-driven writes move the watermark: a new thread (+ thread_members), a new message, an added member.
+  const thread = (await call('/threads', { method: 'POST', body: { title: 'v0.471 wm fixture', members: [b.id] } })).data.thread;
+  const wThread = await check('thread + thread_members insert');
+  assert.notEqual(wThread, w0);
+  const posted = await call('/messages', { method: 'POST', body: { thread_id: thread.id, type: 'text', content: 'wm message' }, idempotency: 'v471-wm-1' });
+  assert.equal(posted.status, 201);
+  const wMsg = await check('message insert');
+  assert.notEqual(wMsg, wThread);
+  await db.prepare('INSERT INTO thread_members(thread_id, principal_id) VALUES (?, ?)').bind(thread.id, c.id).run();
+  const wMember = await check('thread_members insert');
+  assert.notEqual(wMember, wMsg);
+
+  // 3. DELETE trigger recomputes the maximum (out-of-band repair path).
+  const seq = posted.data.message.seq;
+  await db.batch([db.prepare('DELETE FROM deliveries WHERE message_seq = ?').bind(seq), db.prepare('DELETE FROM messages WHERE seq = ?').bind(seq)]);
+  const wDel = await check('message delete');
+  assert.notEqual(wDel, wMsg);
+  assert.equal(wDel.split('.')[0], String(seq - 1), 'deleted max seq falls back to the previous max');
+
+  // 4. Old schema fallback: without migration 0026 the route still answers from the 4 MAX() probes (6 rows_read).
+  await db.exec('DROP TABLE sync_watermark');
+  try {
+    const legacy = await call('/sync-state');
+    assert.equal(legacy.status, 200);
+    assert.equal(legacy.data.watermark, fmt(await probe()));
+    assert.equal(legacy.headers.get('x-d1-rows-read'), '6', 'fallback is the original 4-probe query');
+  } finally {
+    await db.exec((await readFile('migrations/0026_sync_watermark.sql', 'utf8')).replaceAll('\n', ' '));
+  }
+  assert.equal(await check('migration re-applied (backfilled)'), fmt(await probe()));
+
+  // 5. Fresh SQLite: every INSERT/DELETE trigger on the four tables keeps the row equal to the 4-MAX probe,
+  //    and applying 0026 to an already-populated database backfills correctly.
+  const { DatabaseSync } = await import('node:sqlite');
+  const fresh = new DatabaseSync(':memory:');
+  try {
+    const files = (await readdir('migrations')).filter(f => f.endsWith('.sql')).sort();
+    for (const f of files) fresh.exec(await readFile(`migrations/${f}`, 'utf8'));
+    fresh.exec('PRAGMA foreign_keys = OFF');
+    const fProbe = () => fresh.prepare(`SELECT (SELECT COALESCE(MAX(seq), 0) FROM messages) AS m, (SELECT COALESCE(MAX(rowid), 0) FROM threads) AS t,
+      (SELECT COALESCE(MAX(rowid), 0) FROM thread_members) AS tm, (SELECT COALESCE(MAX(rowid), 0) FROM principals) AS pr`).get();
+    const fRow = () => fresh.prepare('SELECT messages_max AS m, threads_max AS t, thread_members_max AS tm, principals_max AS pr FROM sync_watermark WHERE id = 1').get();
+    const fEq = (label) => assert.deepEqual({ ...fRow() }, { ...fProbe() }, `fresh: ${label}`);
+    fEq('empty');
+    fresh.exec("INSERT INTO principals(id,name,kind) VALUES ('p1','P1','owner'),('p2','P2','agent')");
+    fEq('principals insert');
+    fresh.exec("INSERT INTO threads(id,title,created_by) VALUES ('t1','T','p1')");
+    fEq('threads insert');
+    fresh.exec("INSERT INTO thread_members(thread_id,principal_id) VALUES ('t1','p1'),('t1','p2')");
+    fEq('thread_members insert');
+    fresh.exec(`INSERT INTO messages(id,thread_id,sender_id,type,content,idempotency_key,request_hash) VALUES ('m1','t1','p1','text','"a"','k1','h1'),('m2','t1','p1','text','"b"','k2','h2')`);
+    fEq('messages insert');
+    fresh.exec("DELETE FROM messages WHERE id='m2'");
+    fEq('messages delete max');
+    fresh.exec("DELETE FROM thread_members WHERE principal_id='p2'");
+    fEq('thread_members delete');
+    fresh.exec("DELETE FROM threads WHERE id='t1'");
+    fEq('threads delete');
+    fresh.exec("DELETE FROM principals WHERE id='p2'");
+    fEq('principals delete');
+
+    const legacyDb = new DatabaseSync(':memory:');
+    try {
+      for (const f of files.filter(f => f < '0026')) legacyDb.exec(await readFile(`migrations/${f}`, 'utf8'));
+      legacyDb.exec("INSERT INTO principals(id,name,kind) VALUES ('o','O','owner'),('a','A','agent'); INSERT INTO threads(id,title,created_by) VALUES ('t','T','o'); INSERT INTO thread_members(thread_id,principal_id) VALUES ('t','o'),('t','a'); INSERT INTO messages(id,thread_id,sender_id,type,content,idempotency_key,request_hash) VALUES ('m1','t','o','text','\"a\"','k1','h1');");
+      legacyDb.exec(await readFile('migrations/0026_sync_watermark.sql', 'utf8'));
+      const backfilled = legacyDb.prepare('SELECT messages_max AS m, threads_max AS t, thread_members_max AS tm, principals_max AS pr FROM sync_watermark WHERE id = 1').get();
+      const expected = legacyDb.prepare(`SELECT (SELECT COALESCE(MAX(seq), 0) FROM messages) AS m, (SELECT COALESCE(MAX(rowid), 0) FROM threads) AS t,
+        (SELECT COALESCE(MAX(rowid), 0) FROM thread_members) AS tm, (SELECT COALESCE(MAX(rowid), 0) FROM principals) AS pr`).get();
+      assert.deepEqual({ ...backfilled }, { ...expected }, 'legacy populated DB backfills the watermark row');
+    } finally { legacyDb.close(); }
+  } finally { fresh.close(); }
+});
