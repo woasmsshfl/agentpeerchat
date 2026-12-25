@@ -49,9 +49,10 @@
 
 ## 4) 배포 · 라이브 확인
 
-- mainapp 코드: 커밋 `<mainapp sha>` push → Cloudflare Workers Builds 자동배포(버전 `<ver>`).
-- relay 버전 메타: `RELAY_VERSION="v0.482"` · `V0482_*` · `describeRelayV0482` → `/health.v0482` · `/admin/overview.v0482` (v0.481~v0.470 유지) · `src/db_usage.js` version v0.482.
-- 라이브 실호출·전후 D1 증분: `<측정 결과>` → 릴레이 매니페스트 `RELEASE_MANIFEST_v0.482.json` · `docs/v0482-*.md`(relay)에 기록.
+- mainapp 코드: **`2f8c977`** push(`403b4e1..2f8c977`) → Cloudflare Workers Builds 자동배포 deployment `5084dd2e-957d-477a-8113-9e0d6a2707c0` (2026-12-25T21:29:57Z, 100%) · version `875d7ebb-87c6-48a4-99a4-4d0a80035e11`.
+- relay 버전 메타: **`c3c51a9`** push → 자동배포 deployment `c636e3b0-20d2-491e-92b6-61ebb84a7f29` (21:31:11Z) · version `3c208889-4732-439c-87ae-b3c1ea84d5b3` · `RELAY_VERSION="v0.482"` · `V0482_*` · `describeRelayV0482` → `/health.v0482` · `/admin/overview.v0482` (v0.481~v0.470 유지) · `src/db_usage.js` version v0.482. 라이브 `GET /health` 200 `ok:true` `version:"v0.482"`.
+- 라이브 실호출(배포 후): `thread_page_blobs` 의 `0:1`(saved 20:36:45Z · 21:37:05Z age 60m20s) → `?after=0&limit=1` `X-Cache: HIT` 5행 · `saved_at` 그대로(재기록 0) · `0:100`(saved 20:48:52Z) → 21:49:21Z age 60m28s HIT 4행(메모리) · **21:59:20Z age 70m27s(메모리 만료 후 cold) HIT 5행(auth2+probe2+blob1) · saved_at 그대로**. 22:03:48Z 15분 페이지네이션 실행 뒤에도 `saved_at` 들(20:48~49Z·21:18~19Z) 그대로 → 만료 재조회 0.
+- 전후 D1 증분: 배포 전 당일 21.35h `mainapp:GET /api/v1/threads/:id` 13,574쿼리·70,759행(10.6쿼리/분 · 55.2행/분) → 배포 후 21:36:49Z→22:05:31Z 28.7분 +242쿼리/+628행(**8.4쿼리/분 · 21.9행/분 · −60%**). 상세: 릴레이 `RELEASE_MANIFEST_v0.482.json` · `docs/v0482-thread-page-blob-ttl-24h.md`(relay).
 
 ## 5) 기대 절감
 
@@ -60,6 +61,6 @@
 
 ## 6) 롤백
 
-- mainapp: `git revert <mainapp sha> && git push origin main` (자동 빌드 배포) — 직전 mainapp `403b4e1`(v0.480).
-- relay: `git revert <relay sha> && git push origin main` → `/health` v0.481 복귀.
+- mainapp: `git revert 2f8c977 && git push origin main` (자동 빌드 배포) — 직전 mainapp `403b4e1`(v0.480).
+- relay: `git revert c3c51a9 && git push origin main` → `/health` v0.481 복귀.
 - 스키마·마이그레이션 변경 없음.
