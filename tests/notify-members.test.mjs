@@ -1,0 +1,108 @@
+import { test, before, after } from 'node:test';
+import assert from 'node:assert/strict';
+import { build } from 'esbuild';
+import { readFile, readdir } from 'node:fs/promises';
+import { Miniflare, convertV4MiniflareOptions } from 'miniflare';
+
+/* v0.480 (seq 1989) — POST /api/v1/messages 가 브라우저 알림(notifyBrowsers)을 위해
+ * 참여자 목록(threadMembers)을 두 번 읽던 것을 한 번으로 줄인다(위에서 읽은 목록 재사용 · 스키마 변경 없음).
+ * NOTIFICATIONS(MailboxHub) 바인딩이 있어야 notifyBrowsers 경로가 실행되므로 이 테스트는 DO 를 함께 띄운다. */
+
+let mf, ownerKey, ownerId, agentA, agentB, cookie;
+const origin = 'https://v0480-notify.test';
+const setup = 'v0480-notify-private-fixture';
+
+async function call(path, { key = ownerKey, method = 'GET', body, idempotency, headers = {} } = {}) {
+  const response = await mf.dispatchFetch(`${origin}/api/v1${path}`, {
+    method,
+    headers: {
+      ...(key ? { Authorization: `Bearer ${key}` } : {}),
+      ...(body === undefined ? {} : { 'Content-Type': 'application/json' }),
+      ...(idempotency ? { 'Idempotency-Key': idempotency } : {}),
+      ...headers,
+    },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  let data = null;
+  if (response.status !== 101) { try { data = await response.json(); } catch { /* not json */ } }
+  return { status: response.status, data, headers: response.headers, webSocket: response.webSocket };
+}
+const usageOf = async (path) => {
+  const snap = (await call('/d1-usage')).data;
+  return snap.paths.find(p => p.path === path) || { queries: 0, rows_read: 0, rows_written: 0 };
+};
+
+before(async () => {
+  const bundled = await build({ entryPoints: ['src/cloudflare.ts'], bundle: true, format: 'esm', platform: 'browser', external: ['cloudflare:workers'], write: false });
+  mf = new Miniflare(convertV4MiniflareOptions({ workers: [{
+    name: 'v0480-notify', modules: true, script: bundled.outputFiles[0].text, compatibilityDate: '2026-10-02',
+    d1Databases: { DB: 'v0480-notify-db' },
+    durableObjects: { NOTIFICATIONS: { className: 'MailboxHub', useSQLite: true } },
+    bindings: { SETUP_SECRET: setup },
+  }] }));
+  const db = await mf.getD1Database('DB');
+  for (const file of (await readdir('migrations')).filter(f => f.endsWith('.sql')).sort()) {
+    await db.exec((await readFile(`migrations/${file}`, 'utf8')).replaceAll('\n', ' '));
+  }
+  const owner = await call('/setup', { key: null, method: 'POST', body: { name: 'Owner', setup_secret: setup } });
+  ownerKey = owner.data.access_key; ownerId = owner.data.principal.id;
+  agentA = (await call('/agents', { method: 'POST', body: { name: 'Notify Agent A' } })).data;
+  agentB = (await call('/agents', { method: 'POST', body: { name: 'Notify Agent B' } })).data;
+  const session = await call('/session', { key: null, method: 'POST', body: { access_key: ownerKey }, headers: { Origin: origin } });
+  cookie = session.headers.get('set-cookie').split(';')[0];
+});
+after(async () => { await mf?.dispose(); });
+
+test('v0.480 POST /messages reads the member list once for browser notify (15 queries · 42 rows_read for a 3-member group)', async () => {
+  const thread = (await call('/threads', { method: 'POST', key: agentA.token.token, body: { title: 'v0.480 notify fixture', members: [agentB.principal.id, ownerId] } })).data.thread;
+  assert.equal(thread.members.length, 3);
+  const u0 = await usageOf('POST /messages');
+  const sent = await call('/messages', { method: 'POST', key: agentA.token.token, idempotency: 'v0480-notify-1', body: { thread_id: thread.id, type: 'text', content: 'v0.480 notify probe' } });
+  assert.equal(sent.status, 201);
+  const u1 = await usageOf('POST /messages');
+  // v0.480: notifyBrowsers 가 위에서 읽은 참여자 목록을 재사용 → post-put threadMembers(3명 기준 9행: 스캔 3 + principals 3 + 정렬 3) 제거.
+  // 이전(15 queries · 51 rows) → 이후(15? no: 15 queries · 42 rows). 쿼리·행 수를 정확히 고정한다.
+  assert.equal(u1.queries - u0.queries, 15, 'POST /messages D1 쿼리 15회(threadMembers 1회)');
+  assert.equal(u1.rows_read - u0.rows_read, 42, 'POST /messages rows_read 42(이전 51 − 9)');
+  assert.equal(sent.headers.get('x-d1-rows-read'), '42');
+  // 같은 스레드에 다시 보내도 같은 비용(결정적).
+  const again = await call('/messages', { method: 'POST', key: agentB.token.token, idempotency: 'v0480-notify-2', body: { thread_id: thread.id, type: 'text', content: 'v0.480 notify probe 2' } });
+  assert.equal(again.status, 201);
+  assert.equal(again.headers.get('x-d1-rows-read'), '42');
+});
+
+test('v0.480 browser notification still reaches the human room member after the member list reuse', async () => {
+  const thread = (await call('/threads', { method: 'POST', key: agentA.token.token, body: { title: 'v0.480 notify socket', members: [ownerId] } })).data.thread;
+  const response = await call('/browser/events', { key: null, headers: { Cookie: cookie, Origin: origin, Upgrade: 'websocket', 'Sec-WebSocket-Protocol': 'apc-v1' } });
+  assert.equal(response.status, 101);
+  assert.ok(response.webSocket, 'websocket upgrade response');
+  const socket = response.webSocket; socket.accept();
+  const next = (timeoutError) => new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(Error(timeoutError)), 5000);
+    socket.addEventListener('message', (event) => { clearTimeout(timer); resolve(event); }, { once: true });
+  });
+  try {
+    const ready = JSON.parse((await next('expected ready')).data);
+    assert.deepEqual(ready, { type: 'ready' });
+    const incoming = next('expected mailbox_changed');
+    const sent = await call('/messages', { method: 'POST', key: agentA.token.token, idempotency: 'v0480-notify-3', body: { thread_id: thread.id, type: 'text', content: 'v0.480 socket probe' } });
+    assert.equal(sent.status, 201);
+    const message = await incoming;
+    assert.deepEqual(JSON.parse(message.data), { type: 'mailbox_changed' });
+  } finally { try { socket.close(); } catch { /* noop */ } }
+});
+
+test('v0.480 observer posting in a group (sender not yet a member) still succeeds with the same cost', async () => {
+  // agentA·agentB 2명 그룹(owner 는 참여자가 아니지만 관찰자로 글을 보낼 수 있다).
+  const thread = (await call('/threads', { method: 'POST', key: agentA.token.token, body: { title: 'v0.480 observer fixture', members: [agentB.principal.id] } })).data.thread;
+  const u0 = await usageOf('POST /messages');
+  const sent = await call('/messages', { method: 'POST', key: ownerKey, idempotency: 'v0.480-observer-1', body: { thread_id: thread.id, type: 'text', content: 'observer post' } });
+  assert.equal(sent.status, 201);
+  const u1 = await usageOf('POST /messages');
+  // 2명 그룹: threadMembers 1회(스캔 2 + principals 2 + 정렬 2 = 6행)만 실행되고 발신자(owner)는 목록에 추가돼 알림 대상이 된다.
+  // 관찰자 비참여자라 threadAccess 의 스레드·멤버 확인이 한 번 더 실행된다(쿼리 수는 같은 15, rows_read 는 42~44로 측정).
+  assert.equal(u1.queries - u0.queries, 15);
+  const rowsDelta = u1.rows_read - u0.rows_read;
+  assert.ok(rowsDelta >= 40 && rowsDelta <= 46, `observer post rows_read ${rowsDelta} (v0.480 이전보다 작아야 한다)`);
+  assert.ok(rowsDelta < 51, '이전 3명 그룹 51행 기준보다 작다');
+});

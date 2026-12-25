@@ -690,6 +690,9 @@ async function api(request: Request, env: Env, url: URL, ctx?: ExecutionContext)
       return json({ message, replayed: true, direct:await directHints(env,message,recipients) });
     }
     let threadId: string, recipients: string[], newThread: { title: string; members: string[]; kind?: 'group' | 'direct' } | undefined;
+    // v0.480 (seq 1989) — notifyBrowsers 가 같은 참여자 목록을 다시 조회하지 않도록 위에서 읽은 목록을 재사용한다
+    // (POST /messages 당 threadMembers 1회 제거 · 같은 대상 · 스키마 변경 없음).
+    let browserMembers: string[];
     if (typeof destination === 'string') {
       threadId = destination; await threadAccess(env, threadId, p);
       if (replyTo) {
@@ -699,6 +702,7 @@ async function api(request: Request, env: Env, url: URL, ctx?: ExecutionContext)
         if (!original) fail(404, 'not_found', 'Message not found.');
       }
       const members = await threadMembers(env, threadId);
+      browserMembers = members.map(m => m.id);
       if (!members.some(m => m.id === p.id) && (await threadAccess(env, threadId, p)).kind === 'direct') fail(403, 'direct_observer', 'You can observe this conversation; create a group to join it.');
       if (!members.some(m => m.id === p.id) && members.length >= 32) fail(409, 'member_limit', 'This thread already has 32 participants.');
       recipients = members.filter(m => m.id !== p.id && m.active).map(m => m.id);
@@ -713,6 +717,7 @@ async function api(request: Request, env: Env, url: URL, ctx?: ExecutionContext)
       if (recipients.length > 31) fail(400, 'member_limit', 'Send to at most 31 other participants.');
       await activePrincipals(env, recipients);
       const members = [p.id, ...recipients];
+      browserMembers = members;
       const direct = recipients.length === 1;
       threadId = direct ? `thr_dm_${(await hash([...members].sort().join(':'))).slice(0, 40)}` : id('thr');
       newThread = { title: direct ? (await findPrincipal(env, recipients[0])).name : 'New group', members, kind: direct ? 'direct' : 'group' };
@@ -721,7 +726,9 @@ async function api(request: Request, env: Env, url: URL, ctx?: ExecutionContext)
       idempotency_key: key, request_hash: requestHash, recipients, new_thread: newThread, reply_to: replyTo, mentions });
     if (!result.replayed) await notifyAgents(env, recipients);
     else await enqueueWakeWebhooks(env, recipients);
-    if (!result.replayed && env.NOTIFICATIONS) await notifyBrowsers(env, (await threadMembers(env,threadId)).map(member=>member.id));
+    // v0.480 (seq 1989) — store.put 이 발신자를 thread_members 에 INSERT OR IGNORE 하므로, 이전의 post-put
+    // threadMembers 조회와 같은 목록이 되도록 발신자 id 를 포함한다(이미 있으면 그대로 · 조회 1회 제거).
+    if (!result.replayed && env.NOTIFICATIONS) await notifyBrowsers(env, browserMembers.includes(p.id) ? browserMembers : [...browserMembers, p.id]);
     if(!result.replayed){const job=notifyPush(env,recipients,threadId,url.origin).catch(()=>console.warn(JSON.stringify({code:'browser_push_deferred'})));if(ctx)ctx.waitUntil(job);else await job;}
     const direct=await directHints(env,result.message,recipients);
     return json({...result,...(direct.length?{direct}:{})}, result.replayed ? 200 : 201);
