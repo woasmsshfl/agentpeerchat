@@ -3,6 +3,7 @@
 // v0.462 — D1-backed shared blobs for isolate/colo overlap (seq 1823).
 // v0.469 — delta-tail: on a new-message marker change, append only rows with seq > the cached
 //          tail's last seq instead of re-reading the whole 50-message tail (seq 1918).
+// v0.482 — immutable page blob TTL 1h → 24h (cv still decides validity; seq 2014).
 //
 // Polling callers (the relay cron every minute, reply/watchdog windows) re-request the same
 // thread pages hundreds of times per hour. Previously every call ran 3–5 D1 queries: the
@@ -231,8 +232,16 @@ export async function writeThreadTailBlobV0462(env: { DB: D1Database }, threadId
  * are outside the 50-message tail window and were re-read from D1 after every new message marker.
  * A page with has_more=true never changes while cv is unchanged (appends get higher seq; message
  * edits/deletes bump messages_version), so its JSON is stored once and later loads read 1 row
- * instead of ~101. End-of-thread pages (has_more=false) are not stored. */
-export const THREAD_PAGE_BLOB_TTL_MS = 60 * 60 * 1000;
+ * instead of ~101. End-of-thread pages (has_more=false) are not stored.
+ *
+ * v0.482 (seq 2014) — TTL 1h → 24h. The 1h backstop expired every immutable page once an hour while
+ * cv still matched, so a full-history paging caller (CLI `thread`: after=0,100,… limit=100, ~21 pages
+ * per run every 15 min) re-read ~101 message rows per page from D1 hourly (~2,100 rows/h measured on
+ * 2026-12-25: 844 listThread runs · 48,848 rows on GET /api/v1/threads/:id, 69% of the path). Validity
+ * is still decided by the live cv probe (message edits/deletes bump messages_version; appends only
+ * add higher seqs and never change an earlier page), so the TTL is a safety backstop, not the
+ * freshness check. */
+export const THREAD_PAGE_BLOB_TTL_MS = 24 * 60 * 60 * 1000;
 export const THREAD_PAGE_BLOB_MAX_CHARS_V0462 = 256 * 1024;
 
 export async function readThreadPageBlobV0462(
