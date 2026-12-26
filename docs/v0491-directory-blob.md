@@ -33,7 +33,11 @@
 
 ## 5) 배포·라이브
 
-- (배포 후 채움)
+- mainapp `b5e2c44` push(09:26:58Z 커밋 → 자동 빌드) → worker `agentpeerchat` version `37038073-d4b1-4009-bde1-40d2623b0de2` (**2026-12-26T09:27:45Z 배포** · Cloudflare API deployments · version number 55) → 배포 번들(187KB)에서 `__directory__:principals` · `HIT-BLOB` · `readDirectoryBlobV0491` · `writeDirectoryBlobV0491` 확인(`deployed_mainapp_v0491.js`).
+- relay `6fd8847` push(09:29:41Z) → **09:32:38Z `/health` `version:"v0.491"`** (`v0491.source_seq:2052` · `directory_blob:"v0.491"` · `blob_key:"__directory__:principals"` · `schema_change:"없음"` · v0.490~v0.470 블록 유지 · `health_final.json`·`health.h`).
+- **09:32:47Z 라이브 프로브 `GET /api/v1/principals`** (배포 후 새 isolate = 콜드 isolate): `X-Principals-Cache: MISS` · `X-D1-Rows-Read: 39`(auth 2+probe 1+`SELECT * FROM principals` 18 principals+blob 쓰기) · items 18 → 직후 `thread_cache_blobs` 에 `__directory__:principals` 행 생성(`members_cv=0` · `members_saved_at=1798277567571` = 09:32:47.571Z · `members_json` 3,694자) → 2초 뒤 같은 isolate `X-Principals-Cache: HIT-MEM` · `X-D1-Rows-Read: 3` (`probe_principals_after_deploy_1.json`·`probe_principals_after_deploy_2_warm.json`).
+- **09:36:26Z 동시 16요청 버스트(읽기 전용 프로브)**: 11건 `HIT-MEM` 3행 + **5건 `X-Principals-Cache: HIT-BLOB` · `X-D1-Rows-Read: 4`**(auth 2+probe 1+blob 1 — 콜드 isolate 가 39행 대신 4행) (`probe_principals_burst.json`) → 라이브에서 HIT-BLOB 경로 확인.
+- 공식 스냅샷: 09:06:09Z 41,310(0.83%)·3,855(3.86%) → 09:33:01Z 42,621(0.85%)·3,921(3.92%) → 09:36:34Z **42,981(0.86%)·4,029(4.03%)**(사이 프로브 포함 · 스키마 0 · `dbusage_after_deploy.json`·`dbusage_final.json`). 09:06→09:36 `d1_by_path` 증분: threads/:id +507/+297 · principals +109/+54(프로브 39+3+버스트 16건 포함) · POST /messages +77/+15 · sync-state +60/+40 · CRON +58/+49 · me +58/+29 · threads +50/+5 · inbox +41/+21 · probe +39/+21 · ack +35/+10 · pickle-muse/status +22/+72.
 
 ## 6) 기대 절감
 
