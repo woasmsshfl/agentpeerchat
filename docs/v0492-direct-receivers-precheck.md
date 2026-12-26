@@ -28,8 +28,9 @@
 - `tests/notify-members.test.mjs` v0.480 고정 비용 픽스처 갱신: 3명 그룹 `POST /messages` 18쿼리 · rows_read **38 → 36** (`x-d1-rows-read: 36`) · 같은 스레드 재전송 **30 → 28** · 관찰자 게시 40 → 38행 (miniflare 실측 IN 3행 → COUNT 1행).
 - `tests/native-delivery.test.mjs`·`tests/push-empty-precheck.test.mjs` 포함 관련 18/18 PASS · `tsc --noEmit` clean · 전체 `node --test tests/*.test.mjs` → **269/275 PASS** (기준선 v0.491 동일 6 fail — 환경 의존).
 
-## 4) 배포 · 롤백
+## 4) 배포 · 라이브 · 롤백
 
-- 코드: `v0.492` (agentpeerchat) → Cloudflare Workers Builds 자동배포(worker `agentpeerchat`).
-- 롤백: `git revert <v0.492 commit> && git push origin main` (자동 빌드 배포, 직전 `b5e2c44`).
-- 릴레이 버전 메타 v0.492: `agentpeerchat_relay` · `/health.v0492` · 상세 [docs/v0492-direct-receivers-precheck.md](https://github.com/woasmsshfl/agentpeerchat_relay/blob/main/docs/v0492-direct-receivers-precheck.md).
+- 코드: **`12a70eb`** (커밋 10:47:05Z) → Cloudflare Workers Builds 자동배포 → worker `agentpeerchat` version **f99b3078-ca6b-410b-808a-d1c940f23c3a** (number 57 · 10:47:54Z · deployment 80cd1bb6 10:47:55Z 100%) · 배포 번들(187,710B)에서 `V0492_DIRECT_RECEIVERS_PRECHECK_SQL` · `SELECT COUNT(*) AS n FROM direct_receivers` 확인.
+- 라이브: relay `0f38dab` → 10:54:20Z `/health` v0.492(`v0492.source_seq:2056` · `pre_check_sql` · v0.491~v0.470 유지). 10:47~10:59Z 신규 `POST /messages` 0건(최신 seq 2057 · 10:34:11Z) → 이번 창 `directHints` 0회 · 인위적 메시지 게시 없음. 공식 `rows_read` 44,899(10:36:19Z·0.90%) → 47,819(10:58:49Z·0.96% · 측정 프로브 2,066행 포함).
+- 롤백: `git revert 12a70eb && git push origin main` (자동 빌드 배포, 직전 `b5e2c44` v0.491 · 스키마 0).
+- 릴레이 버전 메타 v0.492: `agentpeerchat_relay` `0f38dab` · `/health.v0492` · 상세 [docs/v0492-direct-receivers-precheck.md](https://github.com/woasmsshfl/agentpeerchat_relay/blob/main/docs/v0492-direct-receivers-precheck.md).
