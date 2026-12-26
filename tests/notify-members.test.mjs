@@ -53,7 +53,7 @@ before(async () => {
 });
 after(async () => { await mf?.dispose(); });
 
-test('v0.480 POST /messages reads the member list once for browser notify (15 queries · 42 rows_read for a 3-member group)', async () => {
+test('v0.480 POST /messages reads the member list once for browser notify (15 queries · 37 rows_read for a 3-member group)', async () => {
   const thread = (await call('/threads', { method: 'POST', key: agentA.token.token, body: { title: 'v0.480 notify fixture', members: [agentB.principal.id, ownerId] } })).data.thread;
   assert.equal(thread.members.length, 3);
   const u0 = await usageOf('POST /messages');
@@ -61,14 +61,14 @@ test('v0.480 POST /messages reads the member list once for browser notify (15 qu
   assert.equal(sent.status, 201);
   const u1 = await usageOf('POST /messages');
   // v0.480: notifyBrowsers 가 위에서 읽은 참여자 목록을 재사용 → post-put threadMembers(3명 기준 9행: 스캔 3 + principals 3 + 정렬 3) 제거.
-  // 이전(15 queries · 51 rows) → 이후(15? no: 15 queries · 42 rows). 쿼리·행 수를 정확히 고정한다.
-  assert.equal(u1.queries - u0.queries, 15, 'POST /messages D1 쿼리 15회(threadMembers 1회)');
-  assert.equal(u1.rows_read - u0.rows_read, 42, 'POST /messages rows_read 42(이전 51 − 9)');
-  assert.equal(sent.headers.get('x-d1-rows-read'), '42');
+  // v0.485 (seq 2030): notifyPush 가 구독 0행 확인 COUNT(SELECT COUNT(*) AS n FROM push_subscriptions · 0행) 후 recipients×tokens 조인(5행) 생략 → 42 → 37행(쿼리 수 15 그대로: 조인 1 → COUNT 1).
+  assert.equal(u1.queries - u0.queries, 15, 'POST /messages D1 쿼리 15회(threadMembers 1회 · push 구독 COUNT 1회)');
+  assert.equal(u1.rows_read - u0.rows_read, 37, 'POST /messages rows_read 37(v0.480 42 − notifyPush 빈 구독 조인 5)');
+  assert.equal(sent.headers.get('x-d1-rows-read'), '37');
   // 같은 스레드에 다시 보내도 같은 비용(결정적).
   const again = await call('/messages', { method: 'POST', key: agentB.token.token, idempotency: 'v0480-notify-2', body: { thread_id: thread.id, type: 'text', content: 'v0.480 notify probe 2' } });
   assert.equal(again.status, 201);
-  assert.equal(again.headers.get('x-d1-rows-read'), '42');
+  assert.equal(again.headers.get('x-d1-rows-read'), '37');
 });
 
 test('v0.480 browser notification still reaches the human room member after the member list reuse', async () => {
@@ -100,9 +100,9 @@ test('v0.480 observer posting in a group (sender not yet a member) still succeed
   assert.equal(sent.status, 201);
   const u1 = await usageOf('POST /messages');
   // 2명 그룹: threadMembers 1회(스캔 2 + principals 2 + 정렬 2 = 6행)만 실행되고 발신자(owner)는 목록에 추가돼 알림 대상이 된다.
-  // 관찰자 비참여자라 threadAccess 의 스레드·멤버 확인이 한 번 더 실행된다(쿼리 수는 같은 15, rows_read 는 42~44로 측정).
+  // 관찰자 비참여자라 threadAccess 의 스레드·멤버 확인이 한 번 더 실행된다(쿼리 수는 같은 15, rows_read 는 v0.480 42~44 · v0.485 39로 측정).
   assert.equal(u1.queries - u0.queries, 15);
   const rowsDelta = u1.rows_read - u0.rows_read;
-  assert.ok(rowsDelta >= 40 && rowsDelta <= 46, `observer post rows_read ${rowsDelta} (v0.480 이전보다 작아야 한다)`);
+  assert.ok(rowsDelta >= 35 && rowsDelta <= 41, `observer post rows_read ${rowsDelta} (v0.480 이전보다 작아야 한다 · v0.485 39)`);
   assert.ok(rowsDelta < 51, '이전 3명 그룹 51행 기준보다 작다');
 });

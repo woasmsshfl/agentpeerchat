@@ -3,6 +3,11 @@ import type {Env} from './types';
 import {body,fail,hash} from './security';
 import {validBrowserKey} from './realtime';
 const encode=(data:Uint8Array)=>btoa(String.fromCharCode(...data)).replace(/\+/g,'-').replace(/\//g,'_').replace(/=+$/,'');
+// v0.485 (seq 2030 · @뮤즈) — D1 비스키마 절감 1곳(push 구독 조회): 프로덕션 push_subscriptions 는 0행인데도
+// notifyPush 가 새 메시지마다 recipients×tokens 조인 조회(실측 23 rows_read/회 · 12-25 99회·2,277행 · 00Z 10회·230행)를 실행했다.
+// 구독 행이 하나도 없으면(COUNT 0 · 프로덕션 D1 REST 실측 rows_read 0) 그 조인 조회를 생략한다. 캐시 없음(stale 없음).
+// 확인 실패 시 기존 조회로 폴백한다.
+export const V0485_PUSH_SUBSCRIPTION_PRECHECK_SQL = 'SELECT COUNT(*) AS n FROM push_subscriptions';
 export function pushEndpoint(value:unknown):string {
  if(typeof value!=='string'||value.length>2048)fail(400,'invalid_subscription','Invalid push subscription.');
  let url:URL;try{url=new URL(value);}catch{fail(400,'invalid_subscription','Invalid push subscription.');}
@@ -41,6 +46,10 @@ export async function pushRoutes(request:Request,env:Env,path:string,principal:s
 }
 export async function notifyPush(env:Env,recipients:string[],thread:string,origin:string,send:typeof fetch=fetch){
  if(!recipients.length)return;
+ // v0.485 (seq 2030 · @뮤즈) — 구독 행 존재 확인 1회(빈 테이블이면 rows_read 0) → 0이면 조인 조회 생략 · 실패 시 기존 조회 폴백.
+ let subscriptionCount:number|null=null;
+ try{const row=await env.DB.prepare(V0485_PUSH_SUBSCRIPTION_PRECHECK_SQL).first<{n:number}>();subscriptionCount=Number(row?.n??0);}catch{subscriptionCount=null;}
+ if(subscriptionCount===0)return;
  const {results}=await env.DB.prepare(`SELECT s.* FROM push_subscriptions s JOIN tokens t ON t.id=s.token_id JOIN principals p ON p.id=s.principal_id
  WHERE s.principal_id IN (${recipients.map(()=>'?').join(',')}) AND p.active=1 AND p.kind IN ('owner','human') AND t.revoked_at IS NULL ORDER BY s.updated_at DESC LIMIT 64`).bind(...recipients).all<{endpoint_hash:string;principal_id:string;token_id:string;endpoint:string;p256dh:string;auth:string;language:string}>();
  if(!results.length)return;const config=await configuration(env);let next=0;
