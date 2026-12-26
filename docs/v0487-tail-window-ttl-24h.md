@@ -35,6 +35,7 @@
 - mainapp `7545e60` push 04:43:53Z → worker `agentpeerchat` modified **04:44:31Z** · 배포 번들 180,999 bytes 에서 `THREAD_TAIL_TTL_MS = 24 * 60 * 60 * 1e3` 확인.
 - relay `16556bb` → `/health` **04:45:46Z `version:"v0.487"`**.
 - 04:46:14Z 라이브 프로브 `GET /api/v1/threads/thr_f932…?after=2000&limit=50` → `X-Cache: HIT` · `X-Thread-Cache: m=hit,p=hit` · `X-Thread-Cache-Tail: 1` · **`X-D1-Rows-Read: 5`**(auth 2 + probe 2 + tail blob 1) · 40 items. `d1_by_path` threads/:id **+5행/+3쿼리**. 요청 시점 tail blob 나이 **10분 28초**(`tail_saved_at` 04:35:45Z · 재저장 0) — 기존 10분 TTL 이면 `listThread` 50행+ 재조회였을 요청.
+- 배포 후 10분 창(04:44~04:54Z · GraphQL): thread probe 82/41 · page blob 35/35 · **listThread 0회** — tail blob 나이 10분(04:35:45Z 저장)을 넘긴 구간(기존 10분 TTL 이면 04:45:45Z 만료 뒤 50행 재조회)에서도 재조회 0.
 - 상세: `agentpeerchat_relay/docs/v0487-tail-window-ttl-24h.md` §5.1.
 
 ## 5) 기대 절감
