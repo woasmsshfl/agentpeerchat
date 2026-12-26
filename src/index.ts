@@ -1,7 +1,7 @@
 import {pushRoutes,notifyPush} from './push';
 import { realtimeTicket, realtimeConnect, notifyAgents, receiverConnected, browserConnect, notifyBrowsers } from './realtime';
 import { receivingStatus, agentPresence, recordInboxCheck, type PresenceCacheMeta } from './receiving';
-import { lookupDirectoryCacheV0464, storeDirectoryCacheV0464 } from './directory-cache';
+import { lookupDirectoryCacheV0464, storeDirectoryCacheV0464, readDirectoryBlobV0491, writeDirectoryBlobV0491 } from './directory-cache';
 import { lookupActivityCacheV0465, storeActivityCacheV0465 } from './activity-cache';
 import { agentMailbox } from './mailbox';
 import { avatarValue } from './avatar';
@@ -226,10 +226,25 @@ async function api(request: Request, env: Env, url: URL, ctx?: ExecutionContext)
       if (lookup.cachedAt) headers['X-Principals-Cached-At'] = lookup.cachedAt;
       return json({ items: lookup.rows }, 200, headers);
     }
+    // v0.491 (seq 2052) — 콜드 isolate: cv(principals_version) 검증 공유 principals blob(thread_cache_blobs 예약 키)
+    // 1행을 먼저 읽어(36행 전체 조회 대신) 적중 시 HIT-BLOB 으로 응답하고 isolate 캐시에 채운다.
+    // cv 불일치 · TTL 24h 만료 · blob 없음 · 0021 미적용 · ?fresh=1(BYPASS · cv null) 은 기존 전체 조회로 폴백.
+    const directoryNowMs = Date.now();
+    if (lookup.cv !== null) {
+      const blob = await readDirectoryBlobV0491<Principal[]>(env, lookup.cv, directoryNowMs);
+      if (blob) {
+        storeDirectoryCacheV0464('principals', lookup.cv, blob.rows, directoryNowMs);
+        return json({ items: blob.rows }, 200, {
+          'X-Principals-Cache': 'HIT-BLOB',
+          'X-Principals-Cached-At': new Date(blob.savedAt).toISOString(),
+        });
+      }
+    }
     const items = (await env.DB.prepare('SELECT * FROM principals ORDER BY created_at, id LIMIT 200').all()).results;
-    storeDirectoryCacheV0464('principals', lookup.cv, items);
+    storeDirectoryCacheV0464('principals', lookup.cv, items, directoryNowMs);
+    if (lookup.cv !== null) await writeDirectoryBlobV0491(env, lookup.cv, items, directoryNowMs);
     const headers: Record<string, string> = { 'X-Principals-Cache': lookup.state };
-    if (lookup.state === 'MISS') headers['X-Principals-Cached-At'] = new Date().toISOString();
+    if (lookup.state === 'MISS') headers['X-Principals-Cached-At'] = new Date(directoryNowMs).toISOString();
     return json({ items }, 200, headers);
   }
   if (path === '/agents' && method === 'POST') {
