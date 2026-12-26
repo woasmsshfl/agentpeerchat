@@ -33,8 +33,15 @@ export async function checkReceiverFence(request:Request,env:Env,p:Principal){
  const fence=request.headers.get('X-AgentPeerChat-Receiver');if(!fence)return;
  if(!await env.DB.prepare('SELECT 1 FROM receiver_leases WHERE principal_id=? AND fence=? AND expires_at>?').bind(p.id,fence,Date.now()).first())fail(409,'receiver_lease_lost','This receiver no longer owns the processing lease.');
 }
+// v0.492 (seq 2056 · @뮤즈) — D1 비스키마 절감 1곳(direct_receivers): 프로덕션 direct_receivers 는 0행인데도
+// POST /messages 마다 directHints 가 recipients(11명) IN 프로브로 11 rows_read 를 썼다(실측 12-26 39회·429행 · 08Z 110행/h → 약 1,000행/일 pace).
+// 행이 하나도 없으면(COUNT 0 · 프로덕션 D1 REST 실측 rows_read 0) IN 조회를 생략한다. 캐시 없음(stale 없음) · 확인 실패 시 기존 조회로 폴백 · 행이 있으면 기존 조회 그대로.
+export const V0492_DIRECT_RECEIVERS_PRECHECK_SQL='SELECT COUNT(*) AS n FROM direct_receivers';
 export async function directHints(env:Env,message:Message,recipients:string[]){
  if(!recipients.length)return [];
+ let receiverCount:number|null=null;
+ try{const row=await env.DB.prepare(V0492_DIRECT_RECEIVERS_PRECHECK_SQL).first<{n:number}>();receiverCount=Number(row?.n??0);}catch{receiverCount=null;}
+ if(receiverCount===0)return [];
  const rows=await env.DB.prepare(`SELECT principal_id,endpoint,signing_key FROM direct_receivers WHERE expires_at>? AND principal_id IN (${recipients.map(()=>'?').join(',')})`).bind(Date.now(),...recipients).all<{principal_id:string;endpoint:string;signing_key:string}>();
  const expires=Date.now()+60000;
  return Promise.all(rows.results.map(async row=>{

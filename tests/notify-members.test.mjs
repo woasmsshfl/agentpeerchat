@@ -64,13 +64,15 @@ test('v0.480 POST /messages reads the member list once for browser notify (15 qu
   // v0.485 (seq 2030): notifyPush 가 구독 0행 확인 COUNT(SELECT COUNT(*) AS n FROM push_subscriptions · 0행) 후 recipients×tokens 조인(5행) 생략 → 42 → 37행(쿼리 수 15 그대로: 조인 1 → COUNT 1).
   // v0.489 (seq 2046): POST /messages 가 라이브 threadMembers JOIN 대신 cv probe(1행)+members blob(1행)을 먼저 읽는다 —
   //   첫 글은 blob 이 없어 라이브 JOIN + blob 저장(쿼리 +3) → 18쿼리·38행 · 같은 스레드 다음 글부터는 blob 히트(JOIN 9행 → 2행).
-  assert.equal(u1.queries - u0.queries, 18, 'POST /messages D1 쿼리 18회(v0.489: threadMembers 1회 → cv probe + blob + fallback JOIN + blob 저장 · push 구독 COUNT 1회)');
-  assert.equal(u1.rows_read - u0.rows_read, 38, 'POST /messages rows_read 38(v0.485 37 + cv probe 1 + members blob 1)');
-  assert.equal(sent.headers.get('x-d1-rows-read'), '38');
-  // 같은 스레드에 다시 보내면 v0.489 members blob 히트(라이브 JOIN 9행 → cv probe 1 + blob 1) → 30행.
+  // v0.492 (seq 2056): directHints 가 direct_receivers 0행 확인 COUNT(SELECT COUNT(*) AS n FROM direct_receivers · 1행) 후
+  //   recipients IN 프로브(miniflare 3행 · 프로덕션 11행)를 생략 → 38 → 36행 · 같은 스레드 30 → 28행(쿼리 수 18 그대로: IN 1 → COUNT 1).
+  assert.equal(u1.queries - u0.queries, 18, 'POST /messages D1 쿼리 18회(v0.489: threadMembers 1회 → cv probe + blob + fallback JOIN + blob 저장 · push 구독 COUNT 1회 · direct_receivers COUNT 1회)');
+  assert.equal(u1.rows_read - u0.rows_read, 36, 'POST /messages rows_read 36(v0.485 37 + cv probe 1 + members blob 1 − v0.492 direct_receivers IN 3 → COUNT 1)');
+  assert.equal(sent.headers.get('x-d1-rows-read'), '36');
+  // 같은 스레드에 다시 보내면 v0.489 members blob 히트(라이브 JOIN 9행 → cv probe 1 + blob 1) → 28행(v0.492 전 30행).
   const again = await call('/messages', { method: 'POST', key: agentB.token.token, idempotency: 'v0480-notify-2', body: { thread_id: thread.id, type: 'text', content: 'v0.480 notify probe 2' } });
   assert.equal(again.status, 201);
-  assert.equal(again.headers.get('x-d1-rows-read'), '30');
+  assert.equal(again.headers.get('x-d1-rows-read'), '28');
 });
 
 test('v0.480 browser notification still reaches the human room member after the member list reuse', async () => {
@@ -103,9 +105,9 @@ test('v0.480 observer posting in a group (sender not yet a member) still succeed
   const u1 = await usageOf('POST /messages');
   // 2명 그룹: threadMembers 1회(스캔 2 + principals 2 + 정렬 2 = 6행)만 실행되고 발신자(owner)는 목록에 추가돼 알림 대상이 된다.
   // 관찰자 비참여자라 threadAccess 의 스레드·멤버 확인이 한 번 더 실행된다(쿼리 수는 v0.485 15 → v0.489 18: cv probe + blob + 저장,
-  // rows_read 는 v0.480 42~44 · v0.485 39 · v0.489 첫 글 미스 41로 측정).
+  // rows_read 는 v0.480 42~44 · v0.485 39 · v0.489 첫 글 미스 41 · v0.492 direct_receivers COUNT 로 −2).
   assert.equal(u1.queries - u0.queries, 18);
   const rowsDelta = u1.rows_read - u0.rows_read;
-  assert.ok(rowsDelta >= 37 && rowsDelta <= 43, `observer post rows_read ${rowsDelta} (v0.480 이전보다 작아야 한다 · v0.485 39 · v0.489 41)`);
+  assert.ok(rowsDelta >= 35 && rowsDelta <= 43, `observer post rows_read ${rowsDelta} (v0.480 이전보다 작아야 한다 · v0.489 41 · v0.492 39)`);
   assert.ok(rowsDelta < 51, '이전 3명 그룹 51행 기준보다 작다');
 });
