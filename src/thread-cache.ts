@@ -4,6 +4,7 @@
 // v0.469 — delta-tail: on a new-message marker change, append only rows with seq > the cached
 //          tail's last seq instead of re-reading the whole 50-message tail (seq 1918).
 // v0.482 — immutable page blob TTL 1h → 24h (cv still decides validity; seq 2014).
+// v0.487 — tail-window TTL 10m → 24h (the exact live marker still decides validity; seq 2039).
 //
 // Polling callers (the relay cron every minute, reply/watchdog windows) re-request the same
 // thread pages hundreds of times per hour. Previously every call ran 3–5 D1 queries: the
@@ -46,7 +47,15 @@ export const THREAD_PAGE_TTL_MS = 10 * 60 * 1000; // 10m storage/safety backstop
 // request for the same marker by filtering/slicing the cached messages in memory (no extra D1 read).
 export const THREAD_TAIL_WINDOW_V0460 = 50;
 export const THREAD_TAIL_LIMIT_V0460 = 60;
-export const THREAD_TAIL_TTL_MS = 10 * 60 * 1000;
+// v0.487 (seq 2039) — tail-window TTL 10m → 24h. The cached tail window is served only while the
+// exact live marker `${cv}|${last_message_seq}:${message_count}` matches (parseThreadTailBlobV0462 /
+// readThreadTailCacheV0460) and the delta candidate is validated by cv + counters
+// (parseThreadTailBlobCandidateV0469 / deltaTailExpectedRowsV0469). The 10-minute backstop expired the
+// tail every 10 minutes while the marker was unchanged, so the polling tail-window caller (relay cron
+// ?after=last_message_seq-40&limit=50 every minute) re-read the 50-message tail via store.listThread
+// (50 rows) every ~10 minutes and lost its delta candidate. Same rationale as v0.482 (page blob TTL).
+export const THREAD_TAIL_TTL_MS = 24 * 60 * 60 * 1000;
+export const V0487_TAIL_WINDOW_TTL_MS = 24 * 60 * 60 * 1000;
 export const V0462_THREAD_BLOB_VERSION = 'v0.462';
 export const THREAD_BLOB_MAX_CHARS_V0462 = 256 * 1024;
 const THREAD_PAGE_ITEM_BYTES_V0460 = 256 * 1024;

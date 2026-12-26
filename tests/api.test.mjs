@@ -1409,7 +1409,7 @@ test('v0.469 threads/:id delta-tail: new seq append · 50-seq slicing · full-ta
   assert.deepEqual(afterGap.data, freshGap.data);
   await db.prepare('UPDATE threads SET message_count = (SELECT COUNT(*) FROM messages WHERE thread_id = ?) WHERE id = ?').bind(gapThread.id, gapThread.id).run();
 
-  // 7. Stale cached tail (shared blob older than the 10-minute TTL) → full-tail fallback.
+  // 7. Stale cached tail (shared blob older than the 24-hour TTL, v0.487) → full-tail fallback.
   const staleThread = (await call('/threads', { method: 'POST', key: aKey, body: { title: 'v0.469 stale fixture', members: [b.id] } })).data.thread;
   const stalePost = (key, idem, content) => call('/messages', { method: 'POST', key, idempotency: idem, body: { thread_id: staleThread.id, type: 'text', content } });
   let staleSeq = 0;
@@ -1418,7 +1418,7 @@ test('v0.469 threads/:id delta-tail: new seq append · 50-seq slicing · full-ta
   const staleWarm = await isoCall('v469-stale-a.test', staleUrl(staleSeq - 40), { key: aKey });
   assert.equal(staleWarm.headers.get('x-thread-cache-tail'), '1');
   const staleNew = await stalePost(aKey, 'v469-stale-new', 'stale new message');
-  await db.prepare('UPDATE thread_cache_blobs SET tail_saved_at = ? WHERE thread_id = ?').bind(Date.now() - 11 * 60 * 1000, staleThread.id).run();
+  await db.prepare('UPDATE thread_cache_blobs SET tail_saved_at = ? WHERE thread_id = ?').bind(Date.now() - 25 * 60 * 60 * 1000, staleThread.id).run();
   const afterStale = await isoCall('v469-stale-b.test', staleUrl(staleNew.data.message.seq - 40), { key: aKey });
   assert.equal(afterStale.status, 200);
   assert.equal(afterStale.headers.get('x-thread-cache-delta'), null, 'stale cached tail falls back to full tail');
