@@ -36,7 +36,7 @@
 
 - mainapp `2446f57` push 06:54Z → worker `agentpeerchat` version 50 `a3ef387a-3a64-4110-b495-57e1f3c9cc7c` (06:54:11Z 배포).
 - relay `8b67280` push 06:58Z → 06:59:24Z `/health` version `"v0.489"` (`v0489.source_seq:2046` · `members_ttl_ms:86400000` · `schema_change:"없음"`).
-- 라이브: members blob saved_at 06:11:17.760Z 이 1시간 경계(07:11:17Z)를 넘긴 뒤 `GET /threads/:id` → `X-Thread-Cache: m=hit` · `X-D1-Rows-Read: 5` · saved_at 그대로(기존 1h TTL 이면 36행 JOIN 미스) · POST /messages 자연 게시에서 threadMembers JOIN 소멸 관찰. 상세: `agentpeerchat_relay/docs/v0489-thread-members-blob.md` §5.1.
+- 라이브: 07:11:50Z members blob(saved_at 06:11:17.760Z · age 60분 32.5초) `GET /threads/:id?...after=0&limit=1` → `X-Cache: HIT` · `X-Thread-Cache: m=hit,p=hit` · `X-D1-Rows-Read: 5` · `d1_by_path` +5행/+3쿼리 · saved_at 그대로(기존 1h TTL 이면 36행 JOIN 미스) · 07:12:57Z `POST /messages` 프로브(400 invalid_mentions · 메시지 0행) `d1_by_path` **+6행/+6쿼리**(cv probe 1 + members blob 1 · v0.488 이면 +36행 JOIN) · worker version 50 `a3ef387a`(06:54:11Z) → docs 재빌드 version 51 `47cba3cf`(07:05:35Z). 상세: `agentpeerchat_relay/docs/v0489-thread-members-blob.md` §5.1.
 
 ## 6) 기대 절감
 
