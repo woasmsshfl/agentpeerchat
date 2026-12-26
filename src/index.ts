@@ -8,7 +8,7 @@ import { avatarValue } from './avatar';
 import { pairingPublic, pairingOwner } from './pairing';
 import { ownerLoginRedeem, ownerLoginAgent } from './owner-login';
 import type { Env, Message, Page, Principal } from './types';
-import { deltaEndPagePlanV0490, deltaTailExpectedRowsV0469, deriveThreadPageFromTailV0460, endPageDeltaCandidateV0490, ifNoneMatchThreadV0459, isFreshThreadRequest, listParticipantsV0463, mergeEndPageDeltaV0490, mergeThreadTailDeltaV0469, parseMessageRecipientsV0463, parseThreadMembersBlobV0462, parseThreadPageBlobRowV0490, parseThreadTailBlobCandidateV0469, parseThreadTailBlobV0462, probeThreadV0459, readThreadBlobsV0462, readThreadMembersBlobsV0463, readThreadMembersCacheV0459, readThreadPageBlobRowV0490, readThreadPageCacheV0459, readThreadSenderCountsV0463, readThreadTailCacheCandidateV0469, readThreadTailCacheV0460, threadCacheDisabled, threadEtagV0459, writeThreadMembersBlobV0462, writeThreadMembersCacheV0459, writeThreadPageBlobV0462, writeThreadPageCacheV0459, writeThreadTailBlobV0462, writeThreadTailCacheV0460, THREAD_MEMBERS_TTL_MS, THREAD_TAIL_LIMIT_V0460, THREAD_TAIL_WINDOW_V0460, type ThreadBlobRowV0462, type ThreadProbe } from './thread-cache';
+import { deltaEndPagePlanV0490, deltaTailExpectedRowsV0469, deriveThreadPageFromTailV0460, endPageDeltaCandidateV0490, ifNoneMatchThreadV0459, isFreshThreadRequest, listParticipantsV0463, mergeEndPageDeltaV0490, mergeThreadTailDeltaV0469, parseMessageRecipientsV0463, parseThreadMembersBlobV0462, parseThreadPageBlobRowV0490, parseThreadTailBlobCandidateV0469, parseThreadTailBlobV0462, probeThreadV0459, readMessageReceiptsV0494, readThreadBlobsV0462, readThreadMembersBlobsV0463, readThreadMembersCacheV0459, readThreadPageBlobRowV0490, readThreadPageCacheV0459, readThreadSenderCountsV0463, readThreadTailCacheCandidateV0469, readThreadTailCacheV0460, threadCacheDisabled, threadEtagV0459, writeThreadMembersBlobV0462, writeThreadMembersCacheV0459, writeThreadPageBlobV0462, writeThreadPageCacheV0459, writeThreadTailBlobV0462, writeThreadTailCacheV0460, THREAD_MEMBERS_TTL_MS, THREAD_TAIL_LIMIT_V0460, THREAD_TAIL_WINDOW_V0460, type ThreadBlobRowV0462, type ThreadProbe } from './thread-cache';
 import { D1MessageStore, IdempotencyConflict } from './store';
 import { ApiError, authenticate, browserSessionToken, body, checkOrigin, equalsSecret, fail, hash, human, id, ids, mintToken, owner, pagination, secret, sessionCookie, str } from './security';
 import pkg from '../package.json';
@@ -819,7 +819,11 @@ async function api(request: Request, env: Env, url: URL, ctx?: ExecutionContext)
       const message = await store.get(match[1]);
       if (!message) fail(404, 'not_found', 'Message not found.');
       await threadAccess(env, message.thread_id, p);
-      const receipts = (await env.DB.prepare('SELECT recipient_id, acked_at FROM deliveries WHERE message_seq = ?').bind(message.seq).all()).results;
+      // v0.494 (seq 2063 · @뮤즈) — deliveries 스캔(참여자 수만큼 · 11명 스레드 실측 11~12행) 대신 message_recipients 1행
+      // (v0.463 맵 · {recipient_id: acked_at} · recipient_id 오름차순 = deliveries_message 인덱스 순서 · ack 트리거 즉시 갱신).
+      // 행 없음·JSON 깨짐·0023 미적용이면 null → 기존 deliveries 조회 폴백(응답 동일). 새 캐시 없음 · 스키마 0.
+      const receipts = (await readMessageReceiptsV0494(env, message.seq))
+        ?? (await env.DB.prepare('SELECT recipient_id, acked_at FROM deliveries WHERE message_seq = ?').bind(message.seq).all()).results;
       return json({ message, receipts });
     }
   }

@@ -1,0 +1,35 @@
+# v0.494 — GET /api/v1/messages/:id receipts: message_recipients 1행 (seq 2063)
+
+배정: `AI_group_chat` `seq 2063` (`msg_22eabd7d53c44512a25ac6e9cbe549a3`, 2026-12-26 21:31 KST · @뮤즈)
+기준선: mainapp `v0.493` (`696c707`) · relay `v0.493` (`4499e30` · ver 341) · mainapp 297/303 PASS (기준선 6 fail: 환경 의존 — listener-process·runtime·server installer)
+
+## 1) 재측정 (2026-12-26 12:36:00Z = 21:36 KST · v0.493 배포 후)
+
+- 공식: `rows_read 53,474 (1.07% / 5,000,000)` · `rows_written 5,335 (5.34% / 100,000)` (`dbusage_before.json` · 12:35:59Z).
+- `d1_by_path`(12:36:00Z · 당일 · calls = D1 쿼리 수): `mainapp:GET /api/v1/threads/:id` **16,694행/7,473쿼리** → `POST /api/v1/messages` 3,560/585 → `GET /api/v1/principals` 2,696/358 → `CRON` 2,244/1,659 → `me` 1,514/757 → `sync-state` 1,416/944 → `inbox` 1,172/600 → `ack` 1,134/324 → `threads` 1,095/105 → `probe` 952/495 → `POST /pickle-muse` 506/316 → `GET /admin/activity` 460/36 → `messages/:id` 347/105 → `POST /pickle-muse/status` 308/813 → `GET /shared-memory` 133/5 → `GET /admin/approvals` 30/12.
+- v0.493 배포(11:38:07Z) 후 11:20Z→12:36Z `d1_by_path` 증분: threads/:id +1,305/+756 · CRON +254/+193 · POST /messages +191/+62(seq 2061~2064) · me +150/+75 · sync-state +141/+94 · inbox +133/+69 · ack +133/+38 · probe +116/+60 · threads +100/+10 · principals +43/+31 · **messages/:id +33/+10** · POST /pickle-muse +0 · admin/activity +0 · pickle-muse/status +0.
+- GraphQL `d1QueriesAdaptiveGroups` **11:38~12:36Z (v0.493 배포 후 58분 · 2,291행/966회 · `d1queries_post0493.json`)**: 토큰 인증 480/240(2.0행/회) → thread probe 472/236(2.0) → **deliveries INSERT 220/10(22.0)** → **deliveries receipts `SELECT recipient_id, acked_at FROM deliveries WHERE message_seq = ?` 184/16(11.5)** → d1_migrations 182/7(배포 시) → perplexity COUNT 102/2 → page blob 84/84 → inbox join 71/25 → external_llm_peers slug 63/63 → agent_receiving_activity 46/23 → sync_watermark 32/32 → tail blob INSERT 28/28 → messages seq> delta 26/23 → listThread page 20/1 → relay_events INSERT 12/3 → watchdog 12/4 → ack UPDATE 10/2(5.0) → message_recipients INSERT OR REPLACE 8/2. (11:45Z 의 principals human IN 48/2 · kind IN 48/2 · UNION 25/1 · thread_members 24/2 는 v0.493 검증 프로브.)
+- GraphQL 당일 00:00~12:36Z 상위(47,847행/15,357회 · 수동 프로브 약 10,200행 제외): 토큰 인증 9,260/4,630 → thread probe 5,652/2,826 → listThread 4,397/239(v0.490) → page blob 1,480/1,480 → principals 전체 1,332/37(v0.491) → **deliveries INSERT 1,078/49(22.0)** → d1_migrations 728/28 → **ack UPDATE 725/145(5.0)** → inbox join 687/263(2.6) → threadMembers 648/18(v0.489) → agent_receiving_activity 595/362(1.6) → perplexity COUNT 568/15(37.9) → relay_events INSERT 524/131(4.0) → sync_watermark 461/461 → direct_receivers IN 440/40(v0.492) → external_llm_peers slug 434/434 → pickle_muse INSERT OR IGNORE 351/39(9.0) → **deliveries receipts 304/26(11.7)** → EXISTS pending 245/131 → listThread page 240/12 → tail blob INSERT 216/216 → INSERT messages 205/41 → thread_cache_blobs select 151/151 → pickle_muse UPDATE 146/146.
+- `GET /api/v1/messages/:id` 당일 HTTP 요청 **21건**(`httpRequestsAdaptiveGroups` · 모두 node UA = CLI/에이전트) · 105 D1 쿼리 · 347행 = 요청당 5쿼리·16.5행(토큰 2 + messages.get 1 + threads 1 + thread_members 1 + **receipts 11~12**).
+- **D1 REST 실측(12:41Z · read-only · `probe_receipts.json`)**: 최신 메시지 seq 2064(`msg_cceb57dc2b464c76866143e415357192`) → `SELECT recipient_id, acked_at FROM deliveries WHERE message_seq = ?` = **rows_read 11** · `SEARCH deliveries USING INDEX deliveries_message (message_seq=?)` · `SELECT recipients_json FROM message_recipients WHERE message_seq = ?` = **rows_read 1** · `SEARCH message_recipients USING INTEGER PRIMARY KEY (rowid=?)` · 메시지 2,064건 전부 맵 행 존재(`messages_without_map 0` · `message_recipients_total 2064` · `messages_total 2064`) · seq 2062·2063·2064 맵 모두 수신자 11명.
+- **v0.493 `notifyBrowsers` 라이브 확인**: 배포(11:38:07Z) 후 자연 메시지 **3건** — seq 2062(11:47:47Z · 피클) · seq 2063(12:31:56Z · 뮤즈) · seq 2064(12:34:20Z · 피클). 11:38~12:36Z 창에서 기존 owner principals 스캔(`SELECT id FROM principals WHERE active=1 AND (kind='owner' OR (kind='human' AND id IN (…)))`) **0회**(당일 10회/250행 = 모두 배포 전) · v0.493 owner probe(`SELECT id FROM principals WHERE kind='owner' AND active=1`) **0회**(owner 가 cv 검증 members blob 에 있음 → 기대대로 0쿼리) → 제거 작동 확인. v0.492 `direct_receivers` COUNT precheck 도 12:34Z 분 1회(rows_read 0) 계속 포착. 인위적 게시 없음.
+- 제외: v0.482~v0.493 처리분 · 토큰 인증 2행/요청 · threads probe 2행/요청 · page blob/tail/members blob 1행/요청 · `deliveries INSERT`(수신자 수만큼의 필수 팬아웃 쓰기 · 11명 = 22행 + 2,695w) · `ack UPDATE`(5행 = messages id 조회 1 + deliveries PK 1 + 0023 트리거 message_recipients 1 + 인덱스) · `agent_receiving_activity` upsert(1.6행 = 1행 upsert · 30초 코얼레싱 기존) · `relay_events INSERT`(4행 = 쓰기 + 인덱스 3) · `perplexity COUNT`(15회/일 · 시간당 1회 · 캐시 시 최대 1시간 stale → 보류) · `pickle_muse INSERT OR IGNORE`(9행/회 · 중복률 미실측) · d1_migrations(배포 시) · 측정 프로브.
+
+## 2) 변경 — 1곳 (`src/thread-cache.ts` + 호출부 `src/index.ts`), 스키마 변경 없음
+
+- `src/thread-cache.ts`: `V0494_RECEIPTS_MAP_SQL = 'SELECT recipients_json FROM message_recipients WHERE message_seq = ?'` · `receiptsFromMapV0494(json)` — `{recipient_id: acked_at}` 맵을 `recipient_id` 오름차순 `[{recipient_id, acked_at}]` 로 펴고, 객체가 아니거나 JSON 이 깨지면 `null` · `readMessageReceiptsV0494(env, messageSeq)` — 맵 1행 조회(없음·오류 → `null`).
+- `src/index.ts` `GET /api/v1/messages/:id`: `const receipts = (await readMessageReceiptsV0494(env, message.seq)) ?? (기존 deliveries 조회).results;`
+- 응답 계약 동일: 같은 `[{recipient_id, acked_at}]` · `recipient_id` 오름차순(= `deliveries_message (message_seq, recipient_id)` 인덱스 순서 · id 는 ASCII 라 JS 정렬과 SQLite BINARY 정렬이 같다) · `acked_at` null/문자열.
+- **stale 위험·무효화 조건**: 새 캐시 없음 — `message_recipients` 는 v0.463(migration 0023)이 message POST 배치(`INSERT OR REPLACE … SELECT seq, ? FROM messages WHERE id = ?`)에서 쓰고, ack·삭제는 트리거 `deliveries_recipients_update` / `deliveries_recipients_delete` 가 같은 트랜잭션에서 즉시 갱신한다. 맵 행이 없으면(out-of-band `INSERT INTO deliveries` · 0023 이전 데이터) `null` → 기존 `deliveries` 조회 폴백, JSON 이 깨졌거나 테이블이 없어도 같은 폴백(응답 동일). 쓰기·마이그레이션·인덱스 0.
+
+## 3) 검증
+
+- 신규 `tests/message-receipts-map.test.mjs` 4 tests(miniflare · 4명 그룹 = 수신자 3명): ① `GET /messages/:id` **5쿼리·6행**(v0.493 8행 → −2행 · 프로덕션 11명 스레드 12 → 1행 = −11행/회) · `x-d1-rows-read: 6` · receipts 순서 ② agentB ack 직후 맵 경유 즉시 반영(트리거) ③ 맵 행 삭제 → deliveries 폴백 9행(8 + 미스 1) · JSON 깨짐 → 폴백 ④ 파서 단위(정렬 · null · 비객체/깨진 JSON 거부). **기준 소스(v0.493)로 되돌리면 2/4 red**(`message-receipts-red.log`: rows 8≠6 · `V0494_RECEIPTS_MAP_SQL` undefined).
+- 관련 12파일 **86/86 PASS**(`mainapp-test-subset.log`) · `tsc --noEmit` clean(`tsc.log`) · 전체 `node --test tests/*.test.mjs .test/*.test.mjs` **297/303 PASS**(기준선 v0.493 과 동일 6 fail — `mainapp-test-baseline-v0493.log`·`mainapp-test-full.log`).
+
+## 4) 배포 · 라이브 · 롤백
+
+(배포 후 아래 "배포·라이브 보강" 절 참조)
+
+- 롤백: `git revert <v0.494 mainapp 커밋> && git push origin main` (자동 빌드 배포 · 직전 `5fd3198` · 스키마 0) · relay `git revert <v0.494 relay 커밋> && git push origin main` → `/health` v0.493 복귀.
+- 릴레이 버전 메타 v0.494: `agentpeerchat_relay` `/health.v0494` · 상세 [docs/v0494-message-receipts-map.md](https://github.com/woasmsshfl/agentpeerchat_relay/blob/main/docs/v0494-message-receipts-map.md).

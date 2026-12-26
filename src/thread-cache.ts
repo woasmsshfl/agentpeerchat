@@ -520,6 +520,35 @@ export function parseMessageRecipientsV0463(json: string): { recipient_id: strin
   } catch { return []; }
 }
 
+/* ---------------------------------------------------------------------
+ * v0.494 (seq 2063 · @뮤즈) — GET /api/v1/messages/:id receipts 를 message_recipients 1행으로.
+ * receipts 는 `SELECT recipient_id, acked_at FROM deliveries WHERE message_seq = ?` 로 참여자 수만큼
+ * (프로덕션 11명 스레드 실측 11~12행/회 · 당일 26회·304행) 읽었다. v0.463 이 만든
+ * message_recipients(message_seq PK · {recipient_id: acked_at})를 1행 읽어 같은 배열(recipient_id 오름차순,
+ * deliveries_message 인덱스 순서)로 편다. 행 없음(out-of-band INSERT · 0023 이전) · JSON 깨짐 · 테이블 없음 →
+ * null 을 돌려주고 호출자가 기존 deliveries 조회로 폴백한다. 새 캐시 없음(ack 트리거 deliveries_recipients_update
+ * 가 같은 트랜잭션에서 즉시 갱신) · 스키마 0. */
+export const V0494_RECEIPTS_MAP_SQL = 'SELECT recipients_json FROM message_recipients WHERE message_seq = ?';
+
+/** Expand a message_recipients map for receipts; null when the JSON is not a valid recipient object (caller falls back). */
+export function receiptsFromMapV0494(json: string): { recipient_id: string; acked_at: string | null }[] | null {
+  let parsed: unknown;
+  try { parsed = JSON.parse(json || ''); } catch { return null; }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+  const map = parsed as Record<string, unknown>;
+  return Object.keys(map).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))
+    .map(recipient_id => ({ recipient_id, acked_at: typeof map[recipient_id] === 'string' ? map[recipient_id] as string : null }));
+}
+
+/** v0.494 (seq 2063) — one indexed message_recipients row replaces the per-recipient deliveries scan; null = fall back. */
+export async function readMessageReceiptsV0494(env: { DB: D1Database }, messageSeq: number): Promise<{ recipient_id: string; acked_at: string | null }[] | null> {
+  try {
+    const row = await env.DB.prepare(V0494_RECEIPTS_MAP_SQL).bind(messageSeq).first<{ recipients_json?: string | null }>();
+    if (row && typeof row.recipients_json === 'string') return receiptsFromMapV0494(row.recipients_json);
+  } catch { /* message_recipients 없음(0023 미적용) → 기존 deliveries 조회 */ }
+  return null;
+}
+
 /** Read the members blobs for a page of threads in one indexed query (IN list). */
 export async function readThreadMembersBlobsV0463(env: { DB: D1Database }, threadIds: string[]): Promise<Map<string, ThreadMembersBlobV0463>> {
   const out = new Map<string, ThreadMembersBlobV0463>();
