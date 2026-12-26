@@ -232,7 +232,14 @@ export async function writeThreadTailBlobV0462(env: { DB: D1Database }, threadId
  * are outside the 50-message tail window and were re-read from D1 after every new message marker.
  * A page with has_more=true never changes while cv is unchanged (appends get higher seq; message
  * edits/deletes bump messages_version), so its JSON is stored once and later loads read 1 row
- * instead of ~101. End-of-thread pages (has_more=false) are not stored.
+ * instead of ~101.
+ *
+ * v0.486 (seq 2035) — the end-of-thread page (has_more=false) is stored too, validated by the exact
+ * live marker `${cv}|${last_message_seq}:${message_count}` instead of cv. Before, only has_more=true
+ * pages were kept, so every full-history paging run that missed its 10-minute isolate page cache
+ * re-read the last page from D1 (~83 rows on thr_f932…, 2026-12-26 02:29Z·02:34Z bursts 10–11 runs
+ * ×80). The marker moves on every new message (and cv on edits/deletes), so a stale end page is never
+ * served: a marker mismatch falls back to the listThread read and rewrites the row with the new marker.
  *
  * v0.482 (seq 2014) — TTL 1h → 24h. The 1h backstop expired every immutable page once an hour while
  * cv still matched, so a full-history paging caller (CLI `thread`: after=0,100,… limit=100, ~21 pages
@@ -262,11 +269,19 @@ export async function readThreadPageBlobV0462(
   } catch { return null; }
 }
 
+export const V0486_END_PAGE_BLOB_CACHE = 'v0.486';
+
 export async function writeThreadPageBlobV0462(
-  env: { DB: D1Database }, threadId: string, after: number, limit: number, cv: string, page: Page<Message>, now: number
+  env: { DB: D1Database }, threadId: string, after: number, limit: number, cv: string, page: Page<Message>, now: number, marker?: string
 ): Promise<boolean> {
   try {
-    if (!page || page.has_more !== true) return false;
+    if (!page) return false;
+    // v0.486 — has_more=true immutable page → cv; end-of-thread page (has_more=false) → exact live marker
+    // (callers that do not pass a marker keep the old has_more=true-only behaviour).
+    let storedMarker: string;
+    if (page.has_more === true) storedMarker = cv;
+    else if (typeof marker === 'string' && marker) storedMarker = marker;
+    else return false;
     const json = JSON.stringify(page);
     if (json.length > THREAD_PAGE_BLOB_MAX_CHARS_V0462) return false;
     await env.DB.prepare(
@@ -274,7 +289,7 @@ export async function writeThreadPageBlobV0462(
        VALUES (?, ?, ?, ?, ?)
        ON CONFLICT(thread_id, cache_key) DO UPDATE SET
          marker = excluded.marker, page_json = excluded.page_json, saved_at = excluded.saved_at`
-    ).bind(threadId, `${after}:${limit}`, cv, json, now).run();
+    ).bind(threadId, `${after}:${limit}`, storedMarker, json, now).run();
     return true;
   } catch { return false; /* migration 0022 missing: isolate cache still works */ }
 }

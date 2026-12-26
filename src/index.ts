@@ -632,7 +632,11 @@ async function api(request: Request, env: Env, url: URL, ctx?: ExecutionContext)
     // that are outside the tail window. Immutable full pages (has_more) are kept in D1 page blobs and
     // validated by cv; 1 row instead of ~101 per page after a new message marker.
     const lastSeqNow = Number(probe.row.last_message_seq ?? 0);
-    if (!page && !bypass && after + limit < lastSeqNow) {
+    // v0.486 (seq 2035) — end-of-thread page (has_more=false) is shared in thread_page_blobs too: the
+    // blob's marker is the exact live marker (cv|last_message_seq:message_count), so a new message or
+    // an edit invalidates it at once. Tail-window cursors keep using the tail path only (no page blob).
+    const tailWindowCursor = after >= tailAfter && limit <= THREAD_TAIL_WINDOW_V0460;
+    if (!page && !bypass && (!tailWindowCursor || after + limit < lastSeqNow)) {
       const blobPage = await readThreadPageBlobV0462(env, threadId, after, limit, probe.cv, probe.marker, nowMs);
       if (blobPage) {
         page = blobPage;
@@ -643,7 +647,7 @@ async function api(request: Request, env: Env, url: URL, ctx?: ExecutionContext)
     if (!page) {
       page = await store.listThread(threadId, after, limit);
       await writeThreadPageCacheV0459(url.origin, threadId, after, limit, probe.marker, page, nowMs);
-      await writeThreadPageBlobV0462(env, threadId, after, limit, probe.cv, page, nowMs);
+      await writeThreadPageBlobV0462(env, threadId, after, limit, probe.cv, page, nowMs, tailWindowCursor ? undefined : probe.marker);
     }
     const pageResult: Page<Message> = page;
     const body = JSON.stringify({ thread: { ...viewerTitle(probe.row, membersList, p.id), members: membersList }, ...pageResult });
