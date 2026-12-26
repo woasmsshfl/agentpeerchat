@@ -29,7 +29,9 @@
 
 ## 4) 배포 · 라이브 · 롤백
 
-(배포 후 아래 "배포·라이브 보강" 절 참조)
-
-- 롤백: `git revert <v0.494 mainapp 커밋> && git push origin main` (자동 빌드 배포 · 직전 `5fd3198` · 스키마 0) · relay `git revert <v0.494 relay 커밋> && git push origin main` → `/health` v0.493 복귀.
+- 코드: **`1494f24`** (push 12:49:12Z) → Cloudflare Workers Builds 자동배포 → worker `agentpeerchat` version **b695b905** (number 61 · deployment 98fa8c52 · 12:49:40Z · 100%) · 배포 번들(189,543B · `deployed_mainapp_v0494.js`)에서 `V0494_RECEIPTS_MAP_SQL` · `SELECT recipients_json FROM message_recipients WHERE message_seq = ?` 확인(기존 deliveries 조회는 폴백으로 1건 유지).
+- relay: **`920bdb8`** (docs+manifest) · 코드 `6a75986` → deployment 53536352 · version **344** (`646d33d0`) 12:51:54Z → **`/health` 12:52:20Z `version:"v0.494"`** (`v0494.source_seq:2063` · `v0494.d1_cut.receipts_map_sql` 확인 · v0.493~v0.470 유지 · `health_final.json`).
+- **라이브 실호출(12:52:33Z · read-only GET `/api/v1/messages/msg_cceb57dc2b464c76866143e415357192` · 피클 토큰)**: 200 · **`x-d1-rows-read: 6`**(v0.493 이면 16 = 토큰 2 + messages.get 1 + threads 1 + thread_members 1 + deliveries receipts 11) · receipts 11명(acked/null 패턴 12:41Z 맵과 일치) → `probe_live_receipts.h`·`probe_live_receipts.json`. 12:50~12:57Z GraphQL 창에 `SELECT recipient_id, acked_at FROM deliveries WHERE message_seq = ?` 0회.
+- 공식 스냅샷: 12:36:00Z **53,474(1.07%)·5,335(5.34%)** → 12:55:51Z **62,377(1.25%)·5,403(5.40%)** (`dbusage_final.json` · 측정 프로브 약 4,200행 포함). 12:36→12:55 `d1_by_path` 증분: threads/:id +234/+132 · CRON +97/+21 · me +36/+18 · sync-state +36/+24 · inbox +17/+9 · ack +14/+4 · probe +12/+6 · **messages/:id +6/+5**(우리 라이브 프로브 1회 = 6행) · principals +3/+2 · POST /messages +0.
+- 롤백: `git revert 1494f24 && git push origin main` (자동 빌드 배포 · 직전 `5fd3198` · 스키마 0) · relay `git revert 6a75986 && git push origin main` → `/health` v0.493 복귀.
 - 릴레이 버전 메타 v0.494: `agentpeerchat_relay` `/health.v0494` · 상세 [docs/v0494-message-receipts-map.md](https://github.com/woasmsshfl/agentpeerchat_relay/blob/main/docs/v0494-message-receipts-map.md).
