@@ -6,6 +6,8 @@
 // v0.482 — immutable page blob TTL 1h → 24h (cv still decides validity; seq 2014).
 // v0.487 — tail-window TTL 10m → 24h (the exact live marker still decides validity; seq 2039).
 // v0.489 — members blob TTL 1h → 24h + POST /messages reuses the cv-validated members blob (seq 2046).
+// v0.490 — end-page delta: on a new-message marker change, append only rows with seq > the cached
+//          end page's last seq instead of re-reading the whole end page (~92–101 rows) (seq 2049).
 //
 // Polling callers (the relay cron every minute, reply/watchdog windows) re-request the same
 // thread pages hundreds of times per hour. Previously every call ran 3–5 D1 queries: the
@@ -311,6 +313,110 @@ export async function writeThreadPageBlobV0462(
     ).bind(threadId, `${after}:${limit}`, storedMarker, json, now).run();
     return true;
   } catch { return false; /* migration 0022 missing: isolate cache still works */ }
+}
+
+/* ---------------------------------------------------------------------
+ * v0.490 (seq 2049) — end-page delta for GET /api/v1/threads/:id
+ * ---------------------------------------------------------------------
+ * v0.486 stores the end-of-thread page (has_more=false) in thread_page_blobs validated by the exact
+ * live marker `${cv}|${last_message_seq}:${message_count}`. Every new message moves the marker, so
+ * the next full-history paging run after a new message re-reads the whole end page from D1
+ * (measured 2026-12-26 07:34:00Z after=1953&limit=100 → 96 rows on thr_f932…; 06:19Z 15×92=1,380).
+ * v0.490 mirrors the v0.469 delta-tail: when the stored end page's marker differs from the live
+ * marker by appends only (same cv — edits/deletes bump messages_version — counters consistent:
+ * newCount − oldCount = new rows, last seq = threads.last_message_seq), the route reads only rows
+ * with seq > the stored page's last seq and rebuilds the exact page in memory with the same limit
+ * and 256KB byte budget as store.page(). Any unsafe condition returns null and the caller falls
+ * back to the full listThread read (response contract unchanged). ?fresh=1 never enters this path. */
+export const V0490_END_PAGE_DELTA = 'v0.490';
+
+export interface ThreadPageBlobRowV0490 { marker: string; page: Page<Message>; savedAt: number }
+
+/** Read the stored page blob row (1 indexed row) without judging its marker (v0.490 end-page delta). */
+export async function readThreadPageBlobRowV0490(
+  env: { DB: D1Database }, threadId: string, after: number, limit: number
+): Promise<ThreadPageBlobRowV0490 | null> {
+  try {
+    const row = await env.DB.prepare(
+      `SELECT marker, page_json, saved_at FROM thread_page_blobs WHERE thread_id = ? AND cache_key = ?`
+    ).bind(threadId, `${after}:${limit}`).first<Record<string, unknown>>();
+    if (!row || typeof row.page_json !== 'string') return null;
+    const savedAt = Number(row.saved_at) || 0;
+    if (!(savedAt > 0)) return null;
+    let parsed: Page<Message>;
+    try { parsed = JSON.parse(row.page_json) as Page<Message>; } catch { return null; }
+    if (!parsed || !Array.isArray(parsed.items) || typeof parsed.has_more !== 'boolean') return null;
+    return { marker: String(row.marker ?? ''), page: parsed, savedAt };
+  } catch { return null; }
+}
+
+/** Same validity rule as readThreadPageBlobV0462, applied to an already loaded row (1 row read). */
+export function parseThreadPageBlobRowV0490(
+  row: ThreadPageBlobRowV0490 | null, cv: string, marker: string, now: number
+): Page<Message> | null {
+  if (!row || !(row.savedAt > 0) || now - row.savedAt > THREAD_PAGE_BLOB_TTL_MS) return null;
+  // Immutable complete page → cv; end-of-thread page → exact live marker.
+  const expected = row.page.has_more === true ? cv : marker;
+  return String(row.marker ?? '') === expected ? row.page : null;
+}
+
+/**
+ * Validate a loaded page blob row as an append-only delta candidate for an end page (has_more=false):
+ * the marker's cv matches the live cv, and the page is a complete ascending page for (after, limit)
+ * ending exactly at the marker's last_message_seq. Null → full-read fallback.
+ */
+export function endPageDeltaCandidateV0490(
+  row: ThreadPageBlobRowV0490 | null, cv: string, after: number, limit: number, now: number
+): { page: Page<Message>; prevLastSeq: number; prevCount: number } | null {
+  if (!row || !(row.savedAt > 0) || now - row.savedAt > THREAD_PAGE_BLOB_TTL_MS) return null;
+  if (row.page.has_more !== false) return null;
+  const parts = parseThreadTailMarkerV0469(row.marker);
+  if (!parts || parts.cv !== cv) return null;
+  const items = row.page.items;
+  if (!items.length || items.length > limit) return null;
+  let last = after;
+  for (const item of items) {
+    const seq = Number(item.seq);
+    if (!Number.isSafeInteger(seq) || seq <= last) return null; // strictly ascending and seq > after
+    last = seq;
+  }
+  if (last !== parts.lastSeq) return null; // the end page must end exactly at the marker's last seq
+  return { page: row.page, prevLastSeq: parts.lastSeq, prevCount: parts.count };
+}
+
+/** Appends-only delta plan: expected = message_count delta (1..limit) or null (full-read fallback). */
+export function deltaEndPagePlanV0490(
+  candidate: { prevLastSeq: number; prevCount: number } | null, newLastSeq: number, newCount: number, limit: number
+): { prevLastSeq: number; expected: number } | null {
+  if (!candidate) return null;
+  if (!(newLastSeq > candidate.prevLastSeq) || !(newCount > candidate.prevCount)) return null;
+  const expected = newCount - candidate.prevCount;
+  if (expected < 1 || expected > limit) return null;
+  return { prevLastSeq: candidate.prevLastSeq, expected };
+}
+
+/**
+ * Rebuild the exact (after, limit) page from the cached end page + appended rows: same items,
+ * 256KB byte budget, next_cursor and has_more as store.page() would produce. Null → full-read fallback.
+ */
+export function mergeEndPageDeltaV0490(
+  previous: Page<Message>, deltaItems: Message[], after: number, limit: number, newLastSeq: number
+): Page<Message> | null {
+  if (!previous || previous.has_more !== false || !Array.isArray(deltaItems) || !deltaItems.length) return null;
+  let last = Number(previous.items.at(-1)?.seq ?? 0);
+  for (const item of deltaItems) {
+    const seq = Number(item.seq);
+    if (!Number.isSafeInteger(seq) || seq <= last) return null; // appended rows must continue ascending
+    last = seq;
+  }
+  const merged = { items: [...previous.items, ...deltaItems], next_cursor: String(newLastSeq), has_more: false } as Page<Message>;
+  const derived = deriveThreadPageFromTailV0460(merged, after, limit);
+  if (!derived) return null;
+  if (derived.has_more === false) {
+    if (derived.items.length !== previous.items.length + deltaItems.length) return null;
+    if (Number(derived.items.at(-1)?.seq) !== newLastSeq) return null;
+  }
+  return derived;
 }
 
 export async function readThreadMembersCacheV0459(origin: string, threadId: string, cv: string, now: number): Promise<Principal[] | null> {

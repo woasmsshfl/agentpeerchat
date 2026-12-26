@@ -8,7 +8,7 @@ import { avatarValue } from './avatar';
 import { pairingPublic, pairingOwner } from './pairing';
 import { ownerLoginRedeem, ownerLoginAgent } from './owner-login';
 import type { Env, Message, Page, Principal } from './types';
-import { deltaTailExpectedRowsV0469, deriveThreadPageFromTailV0460, ifNoneMatchThreadV0459, isFreshThreadRequest, listParticipantsV0463, mergeThreadTailDeltaV0469, parseMessageRecipientsV0463, parseThreadMembersBlobV0462, parseThreadTailBlobCandidateV0469, parseThreadTailBlobV0462, probeThreadV0459, readThreadBlobsV0462, readThreadMembersBlobsV0463, readThreadMembersCacheV0459, readThreadPageBlobV0462, readThreadPageCacheV0459, readThreadSenderCountsV0463, readThreadTailCacheCandidateV0469, readThreadTailCacheV0460, threadCacheDisabled, threadEtagV0459, writeThreadMembersBlobV0462, writeThreadMembersCacheV0459, writeThreadPageBlobV0462, writeThreadPageCacheV0459, writeThreadTailBlobV0462, writeThreadTailCacheV0460, THREAD_MEMBERS_TTL_MS, THREAD_TAIL_LIMIT_V0460, THREAD_TAIL_WINDOW_V0460, type ThreadBlobRowV0462, type ThreadProbe } from './thread-cache';
+import { deltaEndPagePlanV0490, deltaTailExpectedRowsV0469, deriveThreadPageFromTailV0460, endPageDeltaCandidateV0490, ifNoneMatchThreadV0459, isFreshThreadRequest, listParticipantsV0463, mergeEndPageDeltaV0490, mergeThreadTailDeltaV0469, parseMessageRecipientsV0463, parseThreadMembersBlobV0462, parseThreadPageBlobRowV0490, parseThreadTailBlobCandidateV0469, parseThreadTailBlobV0462, probeThreadV0459, readThreadBlobsV0462, readThreadMembersBlobsV0463, readThreadMembersCacheV0459, readThreadPageBlobRowV0490, readThreadPageCacheV0459, readThreadSenderCountsV0463, readThreadTailCacheCandidateV0469, readThreadTailCacheV0460, threadCacheDisabled, threadEtagV0459, writeThreadMembersBlobV0462, writeThreadMembersCacheV0459, writeThreadPageBlobV0462, writeThreadPageCacheV0459, writeThreadTailBlobV0462, writeThreadTailCacheV0460, THREAD_MEMBERS_TTL_MS, THREAD_TAIL_LIMIT_V0460, THREAD_TAIL_WINDOW_V0460, type ThreadBlobRowV0462, type ThreadProbe } from './thread-cache';
 import { D1MessageStore, IdempotencyConflict } from './store';
 import { ApiError, authenticate, browserSessionToken, body, checkOrigin, equalsSecret, fail, hash, human, id, ids, mintToken, owner, pagination, secret, sessionCookie, str } from './security';
 import pkg from '../package.json';
@@ -656,11 +656,32 @@ async function api(request: Request, env: Env, url: URL, ctx?: ExecutionContext)
     // an edit invalidates it at once. Tail-window cursors keep using the tail path only (no page blob).
     const tailWindowCursor = after >= tailAfter && limit <= THREAD_TAIL_WINDOW_V0460;
     if (!page && !bypass && (!tailWindowCursor || after + limit < lastSeqNow)) {
-      const blobPage = await readThreadPageBlobV0462(env, threadId, after, limit, probe.cv, probe.marker, nowMs);
+      const pageRow = await readThreadPageBlobRowV0490(env, threadId, after, limit);
+      const blobPage = parseThreadPageBlobRowV0490(pageRow, probe.cv, probe.marker, nowMs);
       if (blobPage) {
         page = blobPage;
         pageHit = true;
         await writeThreadPageCacheV0459(url.origin, threadId, after, limit, probe.marker, blobPage, nowMs);
+      } else if (!tailWindowCursor) {
+        // v0.490 (seq 2049) — end-page delta: the exact live marker moved since the end page was stored,
+        // but only by appends (same cv). Read only rows with seq > the stored page's last seq and rebuild
+        // the exact page in memory instead of re-reading the whole end page (~92–101 rows). Any unsafe
+        // condition (edit/delete → cv change, counter gap, TTL expired, > limit new rows) falls through
+        // to the full listThread read below (response contract unchanged).
+        const candidate = endPageDeltaCandidateV0490(pageRow, probe.cv, after, limit, nowMs);
+        const plan = deltaEndPagePlanV0490(candidate, lastSeqNow, Number(probe.row.message_count ?? 0), limit);
+        if (candidate && plan) {
+          const deltaPage = await store.listThread(threadId, plan.prevLastSeq, plan.expected);
+          if (!deltaPage.has_more && deltaPage.items.length === plan.expected && Number(deltaPage.items.at(-1)?.seq) === lastSeqNow) {
+            const merged = mergeEndPageDeltaV0490(candidate.page, deltaPage.items, after, limit, lastSeqNow);
+            if (merged) {
+              page = merged;
+              pageDelta = true;
+              await writeThreadPageCacheV0459(url.origin, threadId, after, limit, probe.marker, merged, nowMs);
+              await writeThreadPageBlobV0462(env, threadId, after, limit, probe.cv, merged, nowMs, probe.marker);
+            }
+          }
+        }
       }
     }
     if (!page) {
