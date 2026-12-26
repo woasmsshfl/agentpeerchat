@@ -11,11 +11,21 @@
 // of re-reading every row. The marker is read BEFORE the rows are queried, so a concurrent change
 // only causes one extra miss, never a stale entry under the newer marker. When 0020/0024 are not
 // applied the probe fails and the routes use their original query. `?fresh=1` skips the cache.
+//
+// v0.488 (seq 2042) — directory cache TTL 10m → 24h (cv still validates every request; the TTL
+// is only a storage/safety backstop, same rationale as v0.482 page blob · v0.487 tail window).
 
 import type { Env } from './types';
 
 export const V0464_DIRECTORY_CACHE_VERSION = 'v0.464';
-export const V0464_DIRECTORY_TTL_MS = 10 * 60 * 1000; // storage/safety backstop; cv invalidates first
+// v0.488 (seq 2042) — 10m → 24h. Every lookup still compares the live cv from thread_cache_state
+// (principals_version for /principals · principals_version:receiving_version for /presence with the
+// v0.466 incremental path), so a principal change invalidates at once. The 10-minute backstop
+// expired entries while cv was unchanged (`0:0:0`), so a /api/v1/principals poll more than 10 minutes
+// after the previous one re-read all principal rows (36 rows · 39 rows_read including auth+probe)
+// instead of the 3-row hit — measured 05:43:40Z HIT 3행 at age 9m34s → 05:44:30Z MISS 39행 at age 10m16s.
+export const V0488_DIRECTORY_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
+export const V0464_DIRECTORY_TTL_MS = V0488_DIRECTORY_CACHE_TTL_MS; // storage/safety backstop; cv invalidates first
 // v0.465 (seq 1888) — presence rows (last_checked_at) are observation data: when only
 // receiving_version changed (agent inbox checks coalesced every ≥30s), a cached presence row
 // up to this long is served as HIT-MEM-STALE instead of re-reading every agent row on each poll.
