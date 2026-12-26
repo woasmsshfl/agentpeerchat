@@ -33,6 +33,10 @@
 
 ## 4) 배포 · 라이브 · 롤백
 
-- (배포 후 기록 — 아래 'live' 는 후속 커밋에서 보강)
-- 롤백: `git revert <v0.493 mainapp 커밋> && git push origin main` (자동 빌드 배포 · 직전 `0f6d7a8` · 스키마 0) · relay `git revert <v0.493 relay 커밋> && git push origin main`.
+- 코드: **`696c707`** (push 11:40Z) → Cloudflare Workers Builds 자동배포 → worker `agentpeerchat` version **69d07257** (deployment 9b0d5cb6 · 11:38:07Z · 100%) · 배포 번들(188,625B · `deployed_mainapp_v0493.js`)에서 `V0493_OWNER_PROBE_SQL` · `SELECT id FROM principals WHERE kind='owner' AND active=1` 확인(기존 principals 스캔은 폴백으로 1건 유지).
+- relay: **`b45e0dd`** → deployment 907fa641 · version **341** (`d889836e`) 11:43:01Z → `/health` **v0.493** (`v0493.source_seq:2059` · `v0493.d1_cut.owner_probe_sql` 확인 · v0.492~v0.470 유지) · docs `6a30618`.
+- **v0.492 `direct_receivers` COUNT precheck 라이브 확인**: v0.492 배포 10:54:20Z 뒤 자연 메시지 4건 — seq 2058(11:01:15Z) · 2059(11:05:06Z) · 2060(11:19:13Z) · 2061(11:36:12Z · `httpRequestsAdaptiveGroups` `/api/v1/messages` 201 node UA). 11:19Z 분 GraphQL 에서 `SELECT COUNT(*) AS n FROM direct_receivers` 8회 · **rows_read 0** 포착 · 10:54~11:45Z 창 전체에서 recipients IN 프로브 **0회**(배포 전 당일 40회·440행 = 메시지마다 11행) → COUNT precheck 가 IN 프로브를 대체(11:01/11:05/11:36 분은 adaptive 샘플에 COUNT 행이 미포착 · 인위적 게시 없음).
+- 공식 스냅샷: 11:20:00Z **48,853(0.98%)·4,760(4.76%)** → 11:43:42Z **51,672(1.03%)·5,017(5.02%)** (`dbusage_final.json` · 측정 프로브 약 1,100행 포함). 11:20→11:43 `d1_by_path` 증분: threads/:id +395/+230 · CRON +66/+64 · **POST /messages +66/+15**(seq 2061 = 배포 11:38:07Z 전 · v0.492 코드) · ack +56/+16 · inbox +52/+27 · threads +50/+5 · probe +47/+24 · me +42/+21 · sync-state +39/+26 · principals +17/+12.
+- **배포 후 신규 POST /messages 0건**(최신 seq 2061 · 11:36:12Z) → 이번 창에서는 v0.493 `notifyBrowsers` 가 자연 메시지에서 실행되지 않았다. 인위적 게시는 하지 않았다. 절감은 miniflare 실측(3명 그룹 36→29행 · 같은 스레드 28→21행)과 D1 REST 실측(25행 → 0행/1행)으로 확인 — 다음 자연 메시지 때 GraphQL/d1_by_path 로 관찰 가능.
+- 롤백: `git revert 696c707 && git push origin main` (자동 빌드 배포 · 직전 `0f6d7a8` · 스키마 0) · relay `git revert b45e0dd && git push origin main` → `/health` v0.492 복귀.
 - 릴레이 버전 메타 v0.493: `agentpeerchat_relay` `/health.v0493` · 상세 [docs/v0493-notify-browsers-known-principals.md](https://github.com/woasmsshfl/agentpeerchat_relay/blob/main/docs/v0493-notify-browsers-known-principals.md).
