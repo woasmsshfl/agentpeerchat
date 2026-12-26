@@ -31,7 +31,11 @@
 
 ## 5) 배포·라이브
 
-- mainapp `v0.490` push → 자동 배포 후 Cloudflare worker version 확인 · 라이브 관찰은 배포 후 본문에 추가.
+- mainapp `a7a13c9` push(07:57Z) → worker `agentpeerchat` version `bb638a4b-0d25-4755-80b2-510a44890289` (2026-12-26T07:58:18Z 배포 · Cloudflare API deployments) → 배포 스크립트(185KB)에서 `endPageDeltaCandidateV0490`·`mergeEndPageDeltaV0490` 확인.
+- relay `b98b616` push(08:02Z) → **08:02:54Z `/health` `version:"v0.490"`** (`v0490.source_seq:2049` · `end_page_delta:"v0.490"` · `schema_change:"없음"` · v0.489·v0.488·v0.470 블록 유지) · docs `b66a437`·`8a64673`.
+- 배포 후 라이브: **08:03:17Z `GET /threads/thr_f932…?after=1953&limit=100`** (exact live marker `|2050:1997` 일치) → `X-Cache: HIT` · `X-Thread-Cache: m=hit,p=hit` · `X-D1-Rows-Read: 5`(auth 2+probe 2+page blob 1) · items 97 · has_more false — 배포된 워커가 page blob 경로를 정상 제공.
+- 배포 시점(07:58:18Z) 이후 새 메시지가 없어(마지막 seq 2050 · 07:34:17Z) 라이브 delta 의 자연 발생은 아직 전 — 새 메시지 뒤 다음 전체 이력 체인의 끝 페이지가 delta(`X-Thread-Cache: m=hit,p=delta` · `X-Thread-Cache-Delta: 1`)로 처리된다. delta 경로는 같은 소스·같은 빌드 번들의 Miniflare 라이브 테스트로 검증(red-green).
+- 공식 스냅샷: 07:36:25Z 35,555(0.71%)·3,057(3.06%) → 08:03:18Z 38,692(0.77%)·3,327(3.33%)(사이 프로브 포함 · 스키마 0).
 
 ## 6) 기대 절감
 
