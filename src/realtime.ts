@@ -1,4 +1,4 @@
-import type { Env } from './types';
+import type { Env, Principal } from './types';
 import { fail, hash, secret, checkOrigin } from './security';
 
 // Tickets can only open an Agent's notification stream; never authorize the REST API.
@@ -64,12 +64,36 @@ export async function validBrowserKey(env: Env, principal: string, token: string
       AND issuer.active=1 AND issuer.can_help_owner_login=1 AND issuer_key.revoked_at IS NULL
       AND (issuer_key.expires_at IS NULL OR issuer_key.expires_at>?)))`).bind(token,principal,now,now,now).first();
 }
-export async function notifyBrowsers(env: Env, members: string[]) {
+// v0.493 (seq 2059 · @뮤즈) — D1 비스키마 절감 1곳(POST /api/v1/messages → notifyBrowsers):
+// 브라우저 알림 대상(활성 owner + 활성 human 참여자)을 찾느라 `SELECT id FROM principals WHERE active=1 AND
+// (kind='owner' OR (kind='human' AND id IN (...12명)))` 가 MULTI-INDEX OR 로 owner 1행 + 참여자 id 마다 2행 = 25행을 읽었다.
+// 호출자가 cv 검증 members blob(Principal[] · v0.489)을 이미 들고 있으면 kind/active 로 human·owner 참여자를 메모리에서 고르고,
+// 활성 owner 는 known 에 owner 가 있을 때 그 행으로 충족(추가 쿼리 0) · 없을 때만 single_owner 부분 유니크 인덱스 probe 1행
+// (`WHERE kind='owner' AND active=1` · 실측 1행). 목록을 넘기지 않은 호출자(새 스레드 생성 경로)는 기존 조회 그대로.
+// 캐시 추가 없음(cv 검증 blob 그대로 · principals_version 이 kind/active 변경을 즉시 무효화) · 스키마 0 · 알림 대상 계약 동일.
+export const V0493_OWNER_PROBE_SQL = "SELECT id FROM principals WHERE kind='owner' AND active=1";
+export async function notifyBrowsers(env: Env, members: string[], known?: Pick<Principal, 'id' | 'kind' | 'active'>[]) {
   if (!env.NOTIFICATIONS) return;
-  const rows = await env.DB.prepare(`SELECT id FROM principals WHERE active=1 AND
-    (kind='owner' OR (kind='human' AND id IN (${members.map(()=>'?').join(',') || 'NULL'})))`).bind(...members).all<{id:string}>();
-  await Promise.all(rows.results.map(async person => {
-    try { await env.NOTIFICATIONS!.getByName('browser:'+person.id).fetch(new Request('https://notifications/notify',{method:'POST'})); }
+  let ids: string[];
+  if (known) {
+    const targets = new Set<string>();
+    let ownerKnown = false;
+    for (const m of known) {
+      if (m.kind === 'owner') ownerKnown = true;
+      if (m.active && (m.kind === 'owner' || m.kind === 'human')) targets.add(m.id);
+    }
+    if (!ownerKnown) {
+      const owner = await env.DB.prepare(V0493_OWNER_PROBE_SQL).all<{id:string}>();
+      for (const row of owner.results) targets.add(row.id);
+    }
+    ids = [...targets];
+  } else {
+    const rows = await env.DB.prepare(`SELECT id FROM principals WHERE active=1 AND
+      (kind='owner' OR (kind='human' AND id IN (${members.map(()=>'?').join(',') || 'NULL'})))`).bind(...members).all<{id:string}>();
+    ids = rows.results.map(person => person.id);
+  }
+  await Promise.all(ids.map(async id => {
+    try { await env.NOTIFICATIONS!.getByName('browser:'+id).fetch(new Request('https://notifications/notify',{method:'POST'})); }
     catch { console.warn(JSON.stringify({code:'browser_notification_deferred'})); }
   }));
 }

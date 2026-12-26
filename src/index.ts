@@ -751,7 +751,9 @@ async function api(request: Request, env: Env, url: URL, ctx?: ExecutionContext)
     let threadId: string, recipients: string[], newThread: { title: string; members: string[]; kind?: 'group' | 'direct' } | undefined;
     // v0.480 (seq 1989) — notifyBrowsers 가 같은 참여자 목록을 다시 조회하지 않도록 위에서 읽은 목록을 재사용한다
     // (POST /messages 당 threadMembers 1회 제거 · 같은 대상 · 스키마 변경 없음).
+    // v0.493 (seq 2059) — 같은 cv 검증 members blob 의 Principal[](kind·active)도 함께 넘겨 notifyBrowsers 의 principals 스캔(25행)을 없앤다.
     let browserMembers: string[];
+    let browserPrincipals: Principal[] | undefined;
     if (typeof destination === 'string') {
       threadId = destination; await threadAccess(env, threadId, p);
       if (replyTo) {
@@ -763,6 +765,7 @@ async function api(request: Request, env: Env, url: URL, ctx?: ExecutionContext)
       // v0.489 (seq 2046) — 라이브 threadMembers() JOIN(36행) 대신 cv 검증 members blob(2행) 재사용.
       const members = await readThreadMembersCachedV0489(env, threadId);
       browserMembers = members.map(m => m.id);
+      browserPrincipals = members;
       if (!members.some(m => m.id === p.id) && (await threadAccess(env, threadId, p)).kind === 'direct') fail(403, 'direct_observer', 'You can observe this conversation; create a group to join it.');
       if (!members.some(m => m.id === p.id) && members.length >= 32) fail(409, 'member_limit', 'This thread already has 32 participants.');
       recipients = members.filter(m => m.id !== p.id && m.active).map(m => m.id);
@@ -788,7 +791,12 @@ async function api(request: Request, env: Env, url: URL, ctx?: ExecutionContext)
     else await enqueueWakeWebhooks(env, recipients);
     // v0.480 (seq 1989) — store.put 이 발신자를 thread_members 에 INSERT OR IGNORE 하므로, 이전의 post-put
     // threadMembers 조회와 같은 목록이 되도록 발신자 id 를 포함한다(이미 있으면 그대로 · 조회 1회 제거).
-    if (!result.replayed && env.NOTIFICATIONS) await notifyBrowsers(env, browserMembers.includes(p.id) ? browserMembers : [...browserMembers, p.id]);
+    // v0.493 (seq 2059) — members blob 의 Principal[] 도 같은 규칙으로 발신자를 보강해 넘긴다(새 스레드 경로는 기존 조회).
+    if (!result.replayed && env.NOTIFICATIONS) {
+      const list = browserMembers.includes(p.id) ? browserMembers : [...browserMembers, p.id];
+      const known = browserPrincipals ? (browserMembers.includes(p.id) ? browserPrincipals : [...browserPrincipals, p]) : undefined;
+      await notifyBrowsers(env, list, known);
+    }
     if(!result.replayed){const job=notifyPush(env,recipients,threadId,url.origin).catch(()=>console.warn(JSON.stringify({code:'browser_push_deferred'})));if(ctx)ctx.waitUntil(job);else await job;}
     const direct=await directHints(env,result.message,recipients);
     return json({...result,...(direct.length?{direct}:{})}, result.replayed ? 200 : 201);
