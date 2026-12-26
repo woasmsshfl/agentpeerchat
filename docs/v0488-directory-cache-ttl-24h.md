@@ -34,7 +34,8 @@
 
 - mainapp `b256dec` push 05:49:17Z → worker `agentpeerchat` modified **05:49:54Z** · 배포 번들 181,075 bytes 에서 `V0488_DIRECTORY_CACHE_TTL_MS = 24 * 60 * 60 * 1e3` · `V0464_DIRECTORY_TTL_MS = V0488_DIRECTORY_CACHE_TTL_MS` 확인.
 - 배포 직후 프로브 05:51:45Z: 배포로 콜드 isolate → `MISS` 39행(cached-at 05:51:45.377Z) · `d1_by_path` principals +39행/+3쿼리.
-- 10분 초과 후(06:02Z) 재프로브: 같은 cached-at 으로 `HIT-MEM` 3행 — 자세한 값은 relay 문서 §5.1.
+- 05:56:20Z 재빌드 후 재프로브: `MISS` 39행(cached-at 05:56:20.985Z · `d1_by_path` +39행/+3쿼리).
+- **06:07:11Z(age 10분 50초) 재프로브: 같은 cached-at(05:56:20.985Z)으로 `HIT-MEM` 3행 · `X-D1-Rows-Read: 3` · `d1_by_path` +3행/+2쿼리** — 기존 10분 TTL 이면 39행 MISS 였을 요청. 상세: `agentpeerchat_relay/docs/v0488-directory-cache-ttl-24h.md` §5.1.
 - 상세: `agentpeerchat_relay/docs/v0488-directory-cache-ttl-24h.md`.
 
 ## 6) 기대 절감
