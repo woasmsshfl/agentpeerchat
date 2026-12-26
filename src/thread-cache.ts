@@ -5,6 +5,7 @@
 //          tail's last seq instead of re-reading the whole 50-message tail (seq 1918).
 // v0.482 — immutable page blob TTL 1h → 24h (cv still decides validity; seq 2014).
 // v0.487 — tail-window TTL 10m → 24h (the exact live marker still decides validity; seq 2039).
+// v0.489 — members blob TTL 1h → 24h + POST /messages reuses the cv-validated members blob (seq 2046).
 //
 // Polling callers (the relay cron every minute, reply/watchdog windows) re-request the same
 // thread pages hundreds of times per hour. Previously every call ran 3–5 D1 queries: the
@@ -39,7 +40,16 @@
 import type { Message, Page, Principal } from './types';
 
 export const V0459_THREAD_CACHE = 'v0459';
-export const THREAD_MEMBERS_TTL_MS = 60 * 60 * 1000; // 1h storage/safety backstop
+// v0.489 (seq 2046) — members blob TTL 1h → 24h. The shared members list (thread_cache_blobs.members_json)
+// and the isolate/edge members cache are served only while the live cv probe
+// (`principals_version:members_version:messages_version`) matches, so a member add/remove bumps
+// members_version and a principal change bumps principals_version → invalid at once. The 1h backstop
+// expired the blob while cv was unchanged (`0:0:0`), so the first request past the hour re-read the whole
+// thread_members JOIN (36 rows on thr_f932…; measured 04:09Z 1×36 · 05:09Z 1×36 exactly 1h apart ·
+// 06:10~06:11Z 8×36 after the 05:09Z save) and POST /messages on a thread re-read it every post
+// (06:10Z 6×36 = 216 rows). Same rationale as v0.482 (page blob) · v0.487 (tail window) · v0.488 (directory).
+export const V0489_THREAD_MEMBERS_TTL_MS = 24 * 60 * 60 * 1000;
+export const THREAD_MEMBERS_TTL_MS = V0489_THREAD_MEMBERS_TTL_MS; // 24h storage/safety backstop; cv invalidates first
 export const THREAD_PAGE_TTL_MS = 10 * 60 * 1000; // 10m storage/safety backstop
 // v0.459b (seq 1805) — after-cursor churn fix: pollers call ?after=last_message_seq-40/-30/-15 and
 // every new message changes `after`, so an exact (after,limit) page key misses on every message and on

@@ -64,7 +64,8 @@ test('v0.482 immutable page blob stays a 1-row hit past the old 1h TTL (90m) and
   assert.equal(p1.status, 200);
   assert.equal(p1.data.items.length, 2);
   assert.equal(p1.data.has_more, true);
-  assert.equal(p1.headers.get('x-cache'), 'MISS');
+  // v0.489: POST /messages 가 members blob 을 먼저 저장하므로 첫 GET 은 m=hit · p=miss = PARTIAL.
+  assert.equal(p1.headers.get('x-cache'), 'PARTIAL');
   const blob = await db.prepare('SELECT COUNT(*) AS n, MIN(saved_at) AS saved FROM thread_page_blobs WHERE thread_id = ?').bind(thread.id).first();
   assert.equal(blob.n, 1, 'immutable full page is stored in D1');
 

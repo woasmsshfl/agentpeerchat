@@ -913,7 +913,8 @@ test('v0.462 thread_cache_blobs shares marker-validated members/tail across isol
   // 2. First isolate fills D1 source and writes the members + tail blobs.
   const first = await isoCall('iso-a.test', tailUrl(lastSeq - 40), { key: aKey });
   assert.equal(first.status, 200);
-  assert.equal(first.headers.get('x-cache'), 'MISS');
+  // v0.489: POST /messages 가 members blob 을 먼저 저장하므로 첫 GET 은 m=hit · p=miss = PARTIAL.
+  assert.equal(first.headers.get('x-cache'), 'PARTIAL');
   assert.equal(first.data.items.length, 4);
   const blob = await db.prepare('SELECT members_cv, length(members_json) AS mj, tail_marker, length(tail_json) AS tj FROM thread_cache_blobs WHERE thread_id = ?').bind(thread.id).first();
   assert.ok(blob?.members_cv && blob.mj > 0 && blob.tail_marker && blob.tj > 0, 'members and tail blobs are stored in D1');
@@ -997,7 +998,8 @@ test('v0.462 thread_page_blobs serves immutable full-history pages across isolat
   assert.equal(p1.status, 200);
   assert.equal(p1.data.items.length, 2);
   assert.equal(p1.data.has_more, true);
-  assert.equal(p1.headers.get('x-cache'), 'MISS');
+  // v0.489: POST /messages 가 members blob 을 먼저 저장하므로 첫 GET 은 m=hit · p=miss = PARTIAL.
+  assert.equal(p1.headers.get('x-cache'), 'PARTIAL');
   const blobCount = await db.prepare('SELECT COUNT(*) AS n FROM thread_page_blobs WHERE thread_id = ?').bind(thread.id).first();
   assert.equal(blobCount.n, 1, 'immutable full page is stored in D1');
 

@@ -56,7 +56,8 @@ test('v0.486 end-of-thread page (has_more=false) is a 1-row blob hit from a fres
   assert.equal(p1.status, 200);
   assert.equal(p1.data.items.length, 30);
   assert.equal(p1.data.has_more, false);
-  assert.equal(p1.headers.get('x-cache'), 'MISS');
+  // v0.489: POST /messages 가 members blob 을 먼저 저장하므로 첫 GET 은 m=hit · p=miss = PARTIAL.
+  assert.equal(p1.headers.get('x-cache'), 'PARTIAL');
   const blob = await db.prepare('SELECT COUNT(*) AS n, marker, page_json FROM thread_page_blobs WHERE thread_id = ?').bind(thread.id).first();
   assert.equal(blob.n, 1, 'end page (has_more=false) is stored in thread_page_blobs');
   assert.match(String(blob.marker), /\|30:30$/, 'end page marker is the exact live marker cv|last_seq:count');

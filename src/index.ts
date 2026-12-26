@@ -46,6 +46,25 @@ async function threadMembers(env: Env, threadId: string) {
   return (await env.DB.prepare(`SELECT p.* FROM thread_members tm JOIN principals p ON p.id = tm.principal_id
     WHERE tm.thread_id = ? ORDER BY p.created_at, p.id`).bind(threadId).all<Principal>()).results;
 }
+// v0.489 (seq 2046) — POST /messages 도 GET /threads/:id 와 같은 cv 검증 members blob(thread_cache_blobs · v0.462)을
+// 쓴다. 라이브 thread_members JOIN(참여자 수만큼 · 주 스레드 36행) 대신 cv probe(1행) + members blob(1행)으로 읽고,
+// cv(principals_version:members_version:messages_version) 불일치·blob 없음·0020/0021 미적용이면 기존 threadMembers()
+// 라이브 조회로 폴백한다(그 경우 blob 을 다시 씀). 멤버 추가/삭제·프로필 변경은 cv 가 즉시 올라 무효, TTL 24h 는 backstop.
+async function readThreadMembersCachedV0489(env: Env, threadId: string): Promise<Principal[]> {
+  try {
+    const cvRow = await env.DB.prepare(`SELECT principals_version || ':' || members_version || ':' || messages_version AS cv FROM thread_cache_state WHERE id = 1`).first<{ cv?: string }>();
+    if (cvRow && cvRow.cv !== undefined && cvRow.cv !== null) {
+      const cv = String(cvRow.cv);
+      const nowMs = Date.now();
+      const cached = parseThreadMembersBlobV0462(await readThreadBlobsV0462(env, threadId), cv, nowMs);
+      if (cached) return cached;
+      const live = await threadMembers(env, threadId);
+      await writeThreadMembersBlobV0462(env, threadId, cv, live, nowMs);
+      return live;
+    }
+  } catch { /* thread_cache_state/thread_cache_blobs 없음(0020/0021 미적용) → 라이브 조회 */ }
+  return threadMembers(env, threadId);
+}
 // Direct threads store one title from the creator's perspective. Each participant reads
 // the conversation as titled with the other party, so the API rewrites the stored value
 // per viewer instead of leaking the recipient's own name back to it.
@@ -705,7 +724,8 @@ async function api(request: Request, env: Env, url: URL, ctx?: ExecutionContext)
         const original = await env.DB.prepare('SELECT id FROM messages WHERE id = ? AND thread_id = ?').bind(replyTo, threadId).first();
         if (!original) fail(404, 'not_found', 'Message not found.');
       }
-      const members = await threadMembers(env, threadId);
+      // v0.489 (seq 2046) — 라이브 threadMembers() JOIN(36행) 대신 cv 검증 members blob(2행) 재사용.
+      const members = await readThreadMembersCachedV0489(env, threadId);
       browserMembers = members.map(m => m.id);
       if (!members.some(m => m.id === p.id) && (await threadAccess(env, threadId, p)).kind === 'direct') fail(403, 'direct_observer', 'You can observe this conversation; create a group to join it.');
       if (!members.some(m => m.id === p.id) && members.length >= 32) fail(409, 'member_limit', 'This thread already has 32 participants.');
