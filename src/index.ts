@@ -3,6 +3,7 @@ import { realtimeTicket, realtimeConnect, notifyAgents, receiverConnected, brows
 import { receivingStatus, agentPresence, recordInboxCheck, type PresenceCacheMeta } from './receiving';
 import { lookupDirectoryCacheV0464, storeDirectoryCacheV0464, readDirectoryBlobV0491, writeDirectoryBlobV0491 } from './directory-cache';
 import { lookupActivityCacheV0465, storeActivityCacheV0465 } from './activity-cache';
+import { lookupThreadsListCacheV0529, storeThreadsListCacheV0529 } from './threads-list-cache';
 import { agentMailbox } from './mailbox';
 import { avatarValue } from './avatar';
 import { pairingPublic, pairingOwner } from './pairing';
@@ -407,17 +408,47 @@ async function api(request: Request, env: Env, url: URL, ctx?: ExecutionContext)
     // instead of joining thread_members × principals for every member on every call.
     // Falls back to the original single query when 0020/0021 are absent or the cache flag is off.
     if (threadCacheDisabled(env)) return legacyList();
+    // v0.529 (seq 2612) — probe-validated response cache (isolate memory + shared thread_cache_blobs
+    // row keyed by viewer|kind|after|limit): a warm poll costs token auth + 1 probe query (2 rows)
+    // instead of cv + page + members blobs + sender counts (~113 rows owner · ~51 rows agent).
+    // Append-only new messages are patched from the appended message rows only.
+    // ?fresh=1 bypasses; missing 0020/0026 tables keep the v0.463 path below unchanged.
+    const cacheKey = `${p.id}|${p.kind}|${after}|${limit}`;
+    const listLookup = await lookupThreadsListCacheV0529(env, cacheKey, url, Date.now());
+    if (listLookup.body) {
+      const hitHeaders: Record<string, string> = { 'X-Threads-List-Source': 'blob', 'X-Threads-List-Cache': listLookup.state };
+      if (listLookup.cachedAt) hitHeaders['X-Threads-List-Cached-At'] = listLookup.cachedAt;
+      return json(listLookup.body, 200, hitHeaders);
+    }
     try {
-      const cvRow = await env.DB.prepare(`SELECT principals_version || ':' || members_version || ':' || messages_version AS cv FROM thread_cache_state WHERE id = 1`).first<{ cv?: string }>();
-      const cv = String(cvRow?.cv ?? '0:0:0');
-      const { results } = await env.DB.prepare(`WITH page AS (
-          SELECT t.rowid AS cursor, t.* FROM threads t WHERE t.rowid > ? ${p.kind === 'agent' ? 'AND EXISTS (SELECT 1 FROM thread_members tm WHERE tm.thread_id = t.id AND tm.principal_id = ?)' : ''}
+      // probe.coreCv = principals_version:members_version:messages_version (the same cv the members
+      // blob rows carry — threads_version is only a list-cache marker, not part of the members cv).
+      const cv = listLookup.probe
+        ? listLookup.probe.coreCv
+        : String((await env.DB.prepare(`SELECT principals_version || ':' || members_version || ':' || messages_version AS cv FROM thread_cache_state WHERE id = 1`).first<{ cv?: string }>())?.cv ?? '0:0:0');
+      // v0.529 — agent pages start from the membership index (members_principal) instead of
+      // scanning threads × EXISTS: same rows/order, 20 → 13 rows_read for a 3-thread agent.
+      const pageSql = p.kind === 'agent'
+        ? `WITH page AS (
+          SELECT t.rowid AS cursor, t.* FROM thread_members tm JOIN threads t ON t.id = tm.thread_id
+          WHERE tm.principal_id = ? AND t.rowid > ? ORDER BY t.rowid ASC LIMIT ?
+        )
+        SELECT p.*,
+        CASE WHEN m.seq IS NULL THEN NULL ELSE json_object('type', m.type, 'content', json(m.content), 'sender_id', m.sender_id, 'created_at', m.created_at) END AS last_message
+        FROM page p LEFT JOIN messages m ON m.seq = p.last_message_seq
+        ORDER BY p.cursor ASC`
+        : `WITH page AS (
+          SELECT t.rowid AS cursor, t.* FROM threads t WHERE t.rowid > ?
           ORDER BY t.rowid ASC LIMIT ?
         )
         SELECT p.*,
         CASE WHEN m.seq IS NULL THEN NULL ELSE json_object('type', m.type, 'content', json(m.content), 'sender_id', m.sender_id, 'created_at', m.created_at) END AS last_message
         FROM page p LEFT JOIN messages m ON m.seq = p.last_message_seq
-        ORDER BY p.cursor ASC`).bind(after, ...(p.kind === 'agent' ? [p.id] : []), limit + 1).all<{ cursor: number; id: string; last_message: string | null }>();
+        ORDER BY p.cursor ASC`;
+      const pageStmt = p.kind === 'agent'
+        ? env.DB.prepare(pageSql).bind(p.id, after, limit + 1)
+        : env.DB.prepare(pageSql).bind(after, limit + 1);
+      const { results } = await pageStmt.all<{ cursor: number; id: string; last_message: string | null }>();
       const page = results.slice(0, limit);
       const nowMs = Date.now();
       const ids = page.map(row => String(row.id));
@@ -461,7 +492,9 @@ async function api(request: Request, env: Env, url: URL, ctx?: ExecutionContext)
         };
         return viewerTitle(item, item.participants, p.id);
       });
-      return json({ items, next_cursor: String(items.at(-1)?.cursor ?? after), has_more: results.length > limit }, 200, { 'X-Threads-List-Source': 'blob' });
+      const body = { items, next_cursor: String(items.at(-1)?.cursor ?? after), has_more: results.length > limit };
+      await storeThreadsListCacheV0529(env, cacheKey, listLookup.probe, body, nowMs);
+      return json(body, 200, { 'X-Threads-List-Source': 'blob', 'X-Threads-List-Cache': listLookup.state });
     } catch (error) {
       if (error instanceof Error && /no such table:\s*(thread_cache_state|thread_cache_blobs)/i.test(error.message)) return legacyList();
       throw error;

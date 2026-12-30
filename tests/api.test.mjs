@@ -1129,9 +1129,11 @@ test('v0.463 GET /threads rebuilds participants from the cv-validated members bl
   assert.deepEqual(item3.participants.map(p => p.id), [a.id, b.id, c.id].sort());
 
   // 5. Old schema fallback: without thread_cache_blobs the route serves the original single query.
+  // v0.529 — ?fresh=1 bypasses the probe-validated list response cache (like the v0.465 activity test) so the
+  // legacy-schema fallback is actually reached instead of an isolate-memory hit.
   await db.exec('DROP TABLE thread_cache_blobs');
   try {
-    const legacy = await call(`/threads?after=0&limit=100`);
+    const legacy = await call(`/threads?after=0&limit=100&fresh=1`);
     assert.equal(legacy.status, 200);
     assert.equal(legacy.headers.get('x-threads-list-source'), null);
     assert.deepEqual(legacy.data.items.find(t => t.id === thread.id).participants.map(p => p.id), [a.id, b.id, c.id].sort());
